@@ -109,14 +109,15 @@ function classifyStudentActivity(act: StudentActivity | undefined, nowMs: number
   const lastUpdatedMs = act.updated_at ? new Date(act.updated_at).getTime() : 0;
   const elapsedMs = Math.max(0, nowMs - lastUpdatedMs);
   const inactiveMin = Math.floor(elapsedMs / 60000);
-  const isUnlimited =
-    (act.duration_min !== undefined && act.duration_min <= 0) ||
-    (act.test_duration_min !== undefined && act.test_duration_min <= 0);
-
   const hasActiveTestStatus =
     act.test_status === 'TESTING' ||
     act.test_status === 'AWAY' ||
-    act.mode === 'test';
+    (act.mode === 'test' && Boolean(act.exam_id));
+
+  const isUnlimited =
+    hasActiveTestStatus &&
+    ((act.duration_min !== undefined && act.duration_min <= 0) ||
+      (act.test_duration_min !== undefined && act.test_duration_min <= 0));
 
   // 일반 학습/대기 활동은 15분 초과 시 오프라인 처리하되,
   // DB상 미제출 TESTING/AWAY 세션은 3시간까지 카드를 숨기지 않고 '신호 멈춤' 경고를 함께 노출
@@ -263,6 +264,14 @@ export default function DailyActivityMonitoringTab({
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'ONLINE' | 'AWAY' | 'TESTING' | 'OFFLINE'>('ALL');
   const [searchName, setSearchName] = useState('');
   const [soundEnabled, setSoundEnabled] = useState(true);
+  const [backgroundSyncEnabled, setBackgroundSyncEnabled] = useState<boolean>(() => {
+    if (typeof window !== 'undefined') {
+      return localStorage.getItem('eduest_daily_bg_sync_enabled') === 'true';
+    }
+    return false;
+  });
+  const backgroundSyncEnabledRef = useRef<boolean>(backgroundSyncEnabled);
+  backgroundSyncEnabledRef.current = backgroundSyncEnabled;
   const [currentTime, setCurrentTime] = useState(Date.now());
 
   // 실시간 활동 맵 (student_id -> StudentActivity)
@@ -626,6 +635,8 @@ ${logDetails}${logs.length > 5 ? `\n  ...외 ${logs.length - 5}건 추가 이탈
                   is_recall_question: undefined,
                   recall_origin_set: undefined,
                   test_remaining_sec: undefined,
+                  duration_min: undefined,
+                  test_duration_min: undefined,
                   test_status: s.test_status,
                   updated_at: s.updated_at || new Date().toISOString(),
                 };
@@ -709,9 +720,37 @@ ${logDetails}${logs.length > 5 ? `\n  ...외 ${logs.length - 5}건 추가 이탈
 
           setLiveMap((prev) => {
             const existing = prev[p.student_id];
+            const isNonTakingTestBrowse = p.mode === 'test' && (p as any).is_taking_test === false;
+            if (p.mode !== 'test' || isNonTakingTestBrowse) {
+              return {
+                ...prev,
+                [p.student_id]: {
+                  ...(existing || {}),
+                  ...p,
+                  exam_id: undefined,
+                  exam_title: undefined,
+                  bundle_title: undefined,
+                  round: undefined,
+                  question_idx: undefined,
+                  total_questions: undefined,
+                  current_question_number: undefined,
+                  is_installment: undefined,
+                  set_index: undefined,
+                  total_sets: undefined,
+                  set_round: undefined,
+                  set_total_rounds: undefined,
+                  is_recall_question: undefined,
+                  recall_origin_set: undefined,
+                  test_remaining_sec: undefined,
+                  duration_min: undefined,
+                  test_duration_min: undefined,
+                  test_status: undefined,
+                },
+              };
+            }
+
             // 🌟 [핵심 방어벽] 학생이 시험 진행 중(test_status === 'TESTING' 또는 exam_id 존재)일 때,
-            // 부모 컴포넌트의 단순 activity_sync('응시 대기' or '시험지 목록 탐색 중')가
-            // 시험 제목, 회차, 문항 진행률, test_status를 덮어쓰지 못하도록 안전하게 보호!
+            // 부모 컴포넌트의 단순 activity_sync가 시험 제목, 회차, 문항 진행률, test_status를 덮어쓰지 못하도록 안전하게 보호!
             const isCurrentTesting = existing && (existing.test_status === 'TESTING' || existing.exam_id) && existing.mode === 'test';
 
             if (isCurrentTesting && p.mode === 'test') {
@@ -942,6 +981,8 @@ ${logDetails}${logs.length > 5 ? `\n  ...외 ${logs.length - 5}건 추가 이탈
                   is_recall_question: undefined,
                   recall_origin_set: undefined,
                   test_remaining_sec: undefined,
+                  duration_min: undefined,
+                  test_duration_min: undefined,
                   test_status: student.test_status,
                   updated_at: student.updated_at || new Date().toISOString(),
                 },
@@ -951,6 +992,8 @@ ${logDetails}${logs.length > 5 ? `\n  ...외 ${logs.length - 5}건 추가 이탈
               ...prev,
               [student.id]: {
                 ...existing,
+                duration_min: undefined,
+                test_duration_min: undefined,
                 test_status: student.test_status,
                 updated_at: student.updated_at || existing.updated_at,
               },
@@ -960,9 +1003,9 @@ ${logDetails}${logs.length > 5 ? `\n  ...외 ${logs.length - 5}건 추가 이탈
       })
       .subscribe();
 
-    // 30초마다 학생 핑 + DB 상태 백업 동기화 (백그라운드 탭일 때는 일시 정지해 불필요한 Egress 절감)
+    // 30초마다 학생 핑 + DB 상태 백업 동기화 (백그라운드 감시 OFF 시 숨겨진 탭에서는 일시 정지, ON 시 백그라운드 유지)
     const periodicSyncTimer = setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) return;
+      if (typeof document !== 'undefined' && document.hidden && !backgroundSyncEnabledRef.current) return;
       sendMonitoringPings();
       fetchActiveTestingStudents();
     }, 30000);
@@ -1347,6 +1390,39 @@ ${logDetails}${logs.length > 5 ? `\n  ...외 ${logs.length - 5}건 추가 이탈
           >
             {soundEnabled ? <Volume2 size={16} /> : <VolumeX size={16} />}
             <span>{soundEnabled ? '경보음 켜짐' : '경보음 끔'}</span>
+          </button>
+
+          {/* 백그라운드 감시 ON/OFF 토글 */}
+          <button
+            onClick={() => {
+              setBackgroundSyncEnabled((prev) => {
+                const next = !prev;
+                backgroundSyncEnabledRef.current = next;
+                if (typeof window !== 'undefined') {
+                  localStorage.setItem('eduest_daily_bg_sync_enabled', String(next));
+                }
+                setSyncToastMessage(
+                  next
+                    ? '🔄 백그라운드 감시 ON: 다른 창/탭을 보는 중에도 30초마다 감시를 유지합니다.'
+                    : '⏸️ 백그라운드 감시 OFF: 활성창(현재 탭)에서만 30초 자동 감시가 동작합니다.'
+                );
+                setTimeout(() => setSyncToastMessage(null), 3000);
+                return next;
+              });
+            }}
+            className={`flex items-center gap-2 px-3.5 py-2.5 rounded-xl text-xs font-bold transition-all border cursor-pointer ${
+              backgroundSyncEnabled
+                ? 'bg-emerald-50 text-emerald-700 border-emerald-300 hover:bg-emerald-100 shadow-2xs'
+                : 'bg-slate-100 text-slate-500 border-slate-200 hover:bg-slate-200'
+            }`}
+            title={
+              backgroundSyncEnabled
+                ? '현재 ON: 다른 탭/창 뒤에서도 30초마다 감시 동기화 유지 (클릭 시 활성창 전용으로 전환)'
+                : '현재 OFF: 이 감시 화면이 활성창일 때만 30초 동기화 실행 (클릭 시 백그라운드 감시 켜기)'
+            }
+          >
+            <Radio size={15} className={backgroundSyncEnabled ? 'text-emerald-600 animate-pulse' : 'text-slate-400'} />
+            <span>{backgroundSyncEnabled ? '백그라운드 ON' : '백그라운드 OFF'}</span>
           </button>
 
           {/* OS 알림 권한 */}

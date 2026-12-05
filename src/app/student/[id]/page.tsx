@@ -408,6 +408,8 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
   // 🌟 [시험 응시 상태 연동] 자식 시험 컴포넌트(StudentTest2View)의 실시간 응시 상태
   const [testActivity, setTestActivity] = useState<{
     isTaking: boolean;
+    isViewingResult?: boolean;
+    examId?: string;
     examTitle?: string;
     round?: number;
     questionIdx?: number;
@@ -415,6 +417,7 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
     isLockdownActive?: boolean;
     saveProgressToDb?: () => Promise<boolean>;
     exitToExamList?: () => void;
+    pauseAndExitToMenu?: () => Promise<void>;
   }>({ isTaking: false });
 
   // 🌟 [오라버니 기획] 상단 슬라이드 다운 글로벌 메뉴 & DB 자동저장 모달 상태
@@ -429,6 +432,12 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
         return {
           title: `시험: ${testActivity.examTitle || '테스트 진행 중'}`,
           subDetail: testActivity.round ? `시험 응시 중 (${testActivity.round}회차)` : '시험 응시 중',
+        };
+      }
+      if (testActivity.isViewingResult) {
+        return {
+          title: `시험(Test) > 채점 결과 확인 중`,
+          subDetail: testActivity.examTitle || '결과 열람',
         };
       }
       return {
@@ -499,6 +508,9 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
   studentMetaRef.current = student;
   const testActivityRef = useRef(testActivity);
   testActivityRef.current = testActivity;
+  const lastLocationKeyRef = useRef<string>('');
+  const isWakeLockActiveRef = useRef<boolean>(isWakeLockActive);
+  isWakeLockActiveRef.current = isWakeLockActive;
 
   const sendActivityBroadcast = useCallback((forceImmediate = false, overrideAway?: boolean) => {
     if (!student?.id || !isMonitoredRef.current) return;
@@ -508,24 +520,36 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
     }
     if (!channel) return;
 
-    const currentLoc = computeCurrentLocation();
-    const currentIsAway = overrideAway !== undefined ? overrideAway : isAwayRef.current;
-
-    const payload = {
-      student_id: student.id,
-      student_name: student.name,
-      student_grade: student.grade,
-      mode,
-      location_title: currentLoc.title,
-      sub_detail: currentLoc.subDetail,
-      is_away: currentIsAway,
-      away_started_at: currentIsAway ? (awayStartedAtRef.current || Date.now()) : undefined,
-      entered_at: enteredAtRef.current,
-      updated_at: new Date().toISOString(),
-      is_wake_lock_active: Boolean(wakeLockRef.current || isWakeLockActive),
+    const buildPayload = () => {
+      const curMode = modeRef.current;
+      const curLoc = computeCurrentLocationRef.current();
+      const curTestAct = testActivityRef.current;
+      const curStudent = studentMetaRef.current || student;
+      const currentIsAway = overrideAway !== undefined ? overrideAway : isAwayRef.current;
+      const isTakingNow = curMode === 'test' && Boolean(curTestAct?.isTaking);
+      const locKey = `${curMode}|${curLoc.title}|${curLoc.subDetail || ''}`;
+      if (lastLocationKeyRef.current !== locKey) {
+        lastLocationKeyRef.current = locKey;
+        enteredAtRef.current = Date.now();
+      }
+      return {
+        student_id: curStudent.id,
+        student_name: curStudent.name,
+        student_grade: curStudent.grade,
+        mode: curMode,
+        is_taking_test: isTakingNow,
+        exam_id: isTakingNow ? curTestAct?.examId : undefined,
+        location_title: curLoc.title,
+        sub_detail: curLoc.subDetail,
+        is_away: currentIsAway,
+        away_started_at: currentIsAway ? (awayStartedAtRef.current || Date.now()) : undefined,
+        entered_at: enteredAtRef.current,
+        updated_at: new Date().toISOString(),
+        is_wake_lock_active: Boolean(wakeLockRef.current || isWakeLockActiveRef.current),
+      };
     };
 
-    // 즉시 전송인 경우 (이탈/복귀/선생님 핑 응답)
+    // 즉시 전송인 경우 (이탈/복귀/메뉴전환/선생님 핑 응답)
     if (forceImmediate) {
       if (debounceTimerRef.current) {
         clearTimeout(debounceTimerRef.current);
@@ -534,30 +558,28 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
       channel.send({
         type: 'broadcast',
         event: 'activity_sync',
-        payload,
+        payload: buildPayload(),
       });
       return;
     }
 
-    // 위치 변경 시 5초 정착 룰(Debounce)
+    // 세부 위치 변경 시 1.5초 디바운스 후 최신 상태 스냅샷 전송
     if (debounceTimerRef.current) {
       clearTimeout(debounceTimerRef.current);
     }
 
     debounceTimerRef.current = setTimeout(() => {
       if (!isMonitoredRef.current) return;
-      enteredAtRef.current = Date.now();
-      payload.entered_at = enteredAtRef.current;
       const targetChan = proctorChannelRef.current || getProctoringChannel();
       if (targetChan) {
         targetChan.send({
           type: 'broadcast',
           event: 'activity_sync',
-          payload,
+          payload: buildPayload(),
         });
       }
-    }, 5000);
-  }, [student, mode, computeCurrentLocation, isWakeLockActive]);
+    }, 1500);
+  }, [student]);
 
   sendActivityBroadcastRef.current = sendActivityBroadcast;
 
@@ -830,14 +852,14 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
     if (student?.id && isMonitored) {
       sendActivityBroadcast(true);
     }
-  }, [student?.id, isMonitored, mode, testActivity.isTaking, testActivity.examTitle, testActivity.round, sendActivityBroadcast]);
+  }, [student?.id, isMonitored, mode, testActivity.isTaking, testActivity.isViewingResult, testActivity.examTitle, testActivity.round, sendActivityBroadcast]);
 
-  // 위치/세부문항 변경 시 5초 디바운스 트리거 (감시 대상자 & mode !== 'test' 한정)
+  // 위치/세부문항 변경 시 1.5초 디바운스 트리거 (감시 대상자 & mode !== 'test' 한정)
   useEffect(() => {
     if (student?.id && isMonitored && mode !== 'test') {
       sendActivityBroadcast(false);
     }
-  }, [student?.id, isMonitored, mode, currentPath, showReviewer, selectedRecord?.id, selectedTab, sendActivityBroadcast]);
+  }, [student?.id, isMonitored, mode, currentPath, currentActiveFolder?.name, showReviewer, selectedRecord?.id, selectedTab, sendActivityBroadcast]);
 
   // =========================================================================
   // 🏡 [가정·자기주도 학습 분석] 학원 수업 제외 필터 및 가정 체류시간 누적기 (트랙 2)
@@ -1450,6 +1472,10 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
         setCurrentPath([]);
       }
     }
+    if (mode !== newMode) {
+      setShowReviewer(false);
+      setContentData(null);
+    }
     setMode(newMode);
   };
 
@@ -1470,7 +1496,7 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
         return;
       }
 
-      // 2) 🔓 자율 학습 시험인 경우: 안내 화면 표출 및 실제 서버 DB 영구 저장 후 안전 이동!
+      // 2) 🔓 자율 학습 시험인 경우: 안내 화면 표출 + 실시간 시험 상태 PAUSED 정리 + DB 영구 저장 후 안전 이동!
       const menuLabels: Record<string, string> = {
         homework: '숙제(Homework)',
         review: '복습(Review)',
@@ -1482,11 +1508,15 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
       setIsSavingModalOpen(true);
       setIsTopMenuOpen(false);
 
-      if (testActivity?.saveProgressToDb) {
+      if (testActivity?.pauseAndExitToMenu) {
+        await testActivity.pauseAndExitToMenu().catch(() => {});
+      } else if (testActivity?.saveProgressToDb) {
         await testActivity.saveProgressToDb().catch(() => {});
       }
 
       setTimeout(() => {
+        setShowReviewer(false);
+        setContentData(null);
         setMode(newMode);
         setIsSavingModalOpen(false);
       }, 1200);
@@ -1496,6 +1526,8 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
     if (mode === 'library' && newMode !== 'library') {
       flushLibraryAnalyticsSession('manual');
     }
+    setShowReviewer(false);
+    setContentData(null);
     setMode(newMode);
     setIsTopMenuOpen(false);
   };

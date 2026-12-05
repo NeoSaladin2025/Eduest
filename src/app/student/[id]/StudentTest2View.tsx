@@ -78,6 +78,8 @@ interface StudentTest2ViewProps {
   onToggleTopMenu?: () => void;
   onTestActivityChange?: (info: {
     isTaking: boolean;
+    isViewingResult?: boolean;
+    examId?: string;
     examTitle?: string;
     round?: number;
     questionIdx?: number;
@@ -85,6 +87,7 @@ interface StudentTest2ViewProps {
     isLockdownActive?: boolean;
     saveProgressToDb?: () => Promise<boolean>;
     exitToExamList?: () => void;
+    pauseAndExitToMenu?: () => Promise<void>;
   }) => void;
   isMonitored?: boolean;
 }
@@ -1331,11 +1334,22 @@ export default function StudentTest2View({
     }
   }, [isLockdownActive, broadcastProctorStatus, saveProgressToDb, loadTempProgressMap]);
 
+  const pauseAndExitToMenu = useCallback(async () => {
+    try {
+      broadcastProctorStatus('PAUSED');
+      await saveProgressToDb();
+    } catch (err) {
+      console.error('Menu exit save error:', err);
+    }
+  }, [broadcastProctorStatus, saveProgressToDb]);
+
   // 🌟 [부모 대시보드 연동] 현재 시험 응시 상태 변경 시 부모 컴포넌트에 즉시 전파하여 '응시 대기' 오분류 원천 차단
   useEffect(() => {
     if (viewMode === 'taking' && currentExam) {
       onTestActivityChange?.({
         isTaking: true,
+        isViewingResult: false,
+        examId: currentExam.id,
         examTitle: currentExam.title,
         round: currentRound,
         questionIdx: currentQuestionIndex + 1,
@@ -1343,13 +1357,22 @@ export default function StudentTest2View({
         isLockdownActive,
         saveProgressToDb,
         exitToExamList: handleSafeExitExam,
+        pauseAndExitToMenu,
+      });
+    } else if (viewMode === 'result' && currentExam) {
+      onTestActivityChange?.({
+        isTaking: false,
+        isViewingResult: true,
+        examId: currentExam.id,
+        examTitle: currentExam.title,
       });
     } else {
       onTestActivityChange?.({
         isTaking: false,
+        isViewingResult: false,
       });
     }
-  }, [viewMode, currentExam, currentRound, currentQuestionIndex, isLockdownActive, saveProgressToDb, handleSafeExitExam, onTestActivityChange]);
+  }, [viewMode, currentExam, currentRound, currentQuestionIndex, isLockdownActive, saveProgressToDb, handleSafeExitExam, pauseAndExitToMenu, onTestActivityChange]);
 
   // ⌨️ [단축키 M / Esc] 우측 슬라이드 드로어 키보드 단축키
   useEffect(() => {
