@@ -96,7 +96,7 @@ export async function downloadExamAsPdf(
   }
   const duplexBinding: DuplexBindingMode =
     options?.duplexBinding ||
-    (savedDuplex === 'long' || savedDuplex === 'long_raw' || savedDuplex === 'short' ? savedDuplex : 'long');
+    (savedDuplex === 'long' || savedDuplex === 'long_raw' || savedDuplex === 'short' ? savedDuplex : 'long_raw');
 
   // 1. 시험지 타이틀 및 회차, 수험자 메타데이터 정밀 파싱
   const parsed = parseExamRoundAndBaseTitle(exam.title);
@@ -637,9 +637,9 @@ export async function downloadExamAsPdf(
         windowHeight: 1123,
       });
 
-      // 책 넘김(180° 자동 보정) 모드일 때 짝수 쪽(뒷면) 180도 회전 적용
+      // 책 넘김(180° 뒤집기 보정) 모드일 때 실제 출력 순서 기준 짝수 쪽(뒷면) 180도 회전 적용
       let outputCanvas = canvas;
-      if (duplexBinding === 'long' && task.pageNumber % 2 === 0) {
+      if (duplexBinding === 'long' && (taskIdx + 1) % 2 === 0) {
         const rotated = document.createElement('canvas');
         rotated.width = canvas.width;
         rotated.height = canvas.height;

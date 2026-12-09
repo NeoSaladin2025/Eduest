@@ -25,9 +25,7 @@ import {
   ArrowUpDown,
   BookOpen,
   Users,
-  User,
-  RefreshCw,
-  CheckCircle2
+  User
 } from 'lucide-react';
 import { ExamPaper, ExamQuestion } from '@/app/api/test2/exam/route';
 import { parseExamRoundAndBaseTitle } from './treasureTypes';
@@ -35,18 +33,6 @@ import { downloadExamAsPdf, type DuplexBindingMode } from '@/lib/examPdfGenerato
 import ChoiceTextRenderer from '@/components/ChoiceTextRenderer';
 import { CIRCLED_NUMBERS, getCircledSymbol } from '@/lib/choiceGenerator';
 import { extractSourceFileName } from '@/lib/clientQuestionParser';
-import {
-  type BridgePrinterItem,
-  type BridgeDuplexMode,
-  PRINTER_BRIDGE_DOWNLOAD_URL,
-  LATEST_PRINTER_BRIDGE_VERSION,
-  isBridgeVersionAtLeast,
-  fetchBridgePrinters,
-  sendPrintHtmlViaBridge,
-  sendPrintHtmlBatchViaBridge,
-  collectInlineStylesForBridge,
-  inlineImagesInElement,
-} from '@/lib/printerBridgeClient';
 
 interface Student {
   id: string;
@@ -130,8 +116,8 @@ export default function ExamPrintModal({ isOpen, onClose, exam, students }: Exam
   const [showFolderInfo, setShowFolderInfo] = useState(true); // 디폴트: ON (문제 폴더 정보 [5.1] 표기)
   const [showSourceFileName, setShowSourceFileName] = useState(true); // 디폴트: ON (원본 파일명 98-8 함께 표기)
 
-  // 📖 양면 인쇄 넘김 방향 (긴 가장자리 책넘김 vs 짧은 가장자리 위로넘김)
-  const [duplexBinding, setDuplexBinding] = useState<DuplexBindingType>('long'); // 디폴트: 긴 가장자리 (책 넘김★)
+  // 📖 양면 인쇄 넘김 방향 (원본 정방향 책넘김 vs 뒷면 180° 뒤집기 보정 vs 위로넘김)
+  const [duplexBinding, setDuplexBinding] = useState<DuplexBindingType>('long_raw'); // 디폴트: 책 넘김 (원본 정방향★)
   const [previewRotateEven, setPreviewRotateEven] = useState(false); // 화면 미리보기에서도 뒷면 180도 회전 여부 (디폴트: OFF)
 
   // 📝 빠른 정답표 전용 레이아웃 & 옵션 상태
@@ -181,55 +167,6 @@ export default function ExamPrintModal({ isOpen, onClose, exam, students }: Exam
     studentName: string;
   } | null>(null);
   const cancelPrintRef = useRef(false);
-
-  // 🖨️ 로컬 윈도우 트레이 프린터 브릿지 연동 상태
-  const [bridgeConnected, setBridgeConnected] = useState(false);
-  const [bridgeVersion, setBridgeVersion] = useState<string | undefined>(undefined);
-  const [bridgeChecking, setBridgeChecking] = useState(false);
-  const [bridgePrinters, setBridgePrinters] = useState<BridgePrinterItem[]>([]);
-  const [selectedPrinterName, setSelectedPrinterName] = useState<string>('');
-  const [useBridgeDirectPrint, setUseBridgeDirectPrint] = useState<boolean>(true);
-  const [bridgeDuplexMode, setBridgeDuplexMode] = useState<BridgeDuplexMode>('default');
-  const [bridgeCopies, setBridgeCopies] = useState<number>(1);
-  const [bridgePrintToast, setBridgePrintToast] = useState<string | null>(null);
-
-  const refreshBridgePrinters = async () => {
-    setBridgeChecking(true);
-    try {
-      const result = await fetchBridgePrinters();
-      setBridgeConnected(result.connected);
-      setBridgeVersion(result.version);
-      setBridgePrinters(result.printers);
-      if (result.connected && result.printers.length > 0) {
-        const savedPrinter = localStorage.getItem('eduest_selected_printer_name') || '';
-        const hasSaved = result.printers.some(p => p.name === savedPrinter);
-        if (hasSaved) {
-          setSelectedPrinterName(savedPrinter);
-        } else if (result.defaultPrinter && result.printers.some(p => p.name === result.defaultPrinter)) {
-          setSelectedPrinterName(result.defaultPrinter);
-        } else {
-          setSelectedPrinterName(result.printers[0].name);
-        }
-      }
-    } finally {
-      setBridgeChecking(false);
-    }
-  };
-
-  useEffect(() => {
-    if (!isOpen) return;
-    try {
-      const savedDirect = localStorage.getItem('eduest_use_bridge_direct_print');
-      if (savedDirect !== null) setUseBridgeDirectPrint(savedDirect === 'true');
-      const savedBridgeDuplex = localStorage.getItem('eduest_bridge_duplex_mode');
-      if (savedBridgeDuplex === 'default' || savedBridgeDuplex === 'simplex' || savedBridgeDuplex === 'long' || savedBridgeDuplex === 'short') {
-        setBridgeDuplexMode(savedBridgeDuplex);
-      }
-    } catch {
-      // ignore
-    }
-    refreshBridgePrinters();
-  }, [isOpen]);
 
   // 컴포넌트 언마운트 시 인쇄 플래그 정리
   useEffect(() => {
@@ -393,12 +330,19 @@ export default function ExamPrintModal({ isOpen, onClose, exam, students }: Exam
         setShowSourceFileName(savedSourceFileName === 'true');
       }
 
-      // 7. 양면 인쇄 넘김 방향 및 미리보기 강제 회전 복원 (디폴트: 책 넘김 180° 보정 long)
-      const savedDuplex = localStorage.getItem('eduest_print_duplex_binding');
-      if (savedDuplex === 'long' || savedDuplex === 'long_raw' || savedDuplex === 'short') {
-        setDuplexBinding(savedDuplex);
+      // 7. 양면 인쇄 넘김 방향 및 미리보기 강제 회전 복원 (디폴트: 책 넘김 원본 정방향 long_raw)
+      const migratedDuplexV2 = localStorage.getItem('eduest_print_duplex_default_v2');
+      if (migratedDuplexV2 !== '1') {
+        setDuplexBinding('long_raw');
+        localStorage.setItem('eduest_print_duplex_binding', 'long_raw');
+        localStorage.setItem('eduest_print_duplex_default_v2', '1');
       } else {
-        setDuplexBinding('long'); // 디폴트: 책 넘김 (뒷면 180° 자동 보정★)
+        const savedDuplex = localStorage.getItem('eduest_print_duplex_binding');
+        if (savedDuplex === 'long' || savedDuplex === 'long_raw' || savedDuplex === 'short') {
+          setDuplexBinding(savedDuplex);
+        } else {
+          setDuplexBinding('long_raw'); // 디폴트: 책 넘김 (원본 정방향★)
+        }
       }
 
       const savedRotateEven = localStorage.getItem('eduest_print_preview_rotate_even');
@@ -997,6 +941,16 @@ export default function ExamPrintModal({ isOpen, onClose, exam, students }: Exam
     return manuallySelectedPages.size > 0 ? manuallySelectedPages : allSet;
   }, [pageRangePreset, customPageInput, manuallySelectedPages, totalPages, questionPages.length]);
 
+  // 실제 출력 순서(선택된 페이지 기준 1, 2, 3...) 맵핑 — 부분 인쇄 시에도 뒷면(짝수 번째 장) 판별이 정확하도록 보정
+  const printedPageOrderMap = useMemo<Map<number, number>>(() => {
+    const sorted = Array.from(effectiveSelectedPages).sort((a, b) => a - b);
+    const map = new Map<number, number>();
+    sorted.forEach((pNum, idx) => {
+      map.set(pNum, idx + 1);
+    });
+    return map;
+  }, [effectiveSelectedPages]);
+
   const handlePagePresetChange = (preset: PageRangePresetType) => {
     setPageRangePreset(preset);
     if (preset === 'all') {
@@ -1328,14 +1282,14 @@ export default function ExamPrintModal({ isOpen, onClose, exam, students }: Exam
       const paddingVal = resolvedMargins.cssPadding;
 
       // 공통 완벽한 A4 인쇄 HTML 빌더
-      const buildDocumentHtml = (contentHtml: string, stylesOverride?: string) => `
+      const buildDocumentHtml = (contentHtml: string) => `
         <!DOCTYPE html>
         <html>
           <head>
             <meta charset="utf-8" />
             <base href="${window.location.origin}/" />
             <title>${exam.title} - 시험지 인쇄</title>
-            ${stylesOverride ?? combinedStyles}
+            ${combinedStyles}
             <style>
               @page {
                 size: A4 portrait;
@@ -1419,158 +1373,6 @@ export default function ExamPrintModal({ isOpen, onClose, exam, students }: Exam
           }
         });
       };
-
-      // 🖨️ 로컬 트레이 브릿지 다이렉트 인쇄 모드
-      if (bridgeConnected && useBridgeDirectPrint && selectedPrinterName) {
-        const bridgeStyles = collectInlineStylesForBridge();
-        const baseDiv = document.createElement('div');
-        baseDiv.innerHTML = printArea.innerHTML;
-        filterSelectedSheets(baseDiv);
-        await inlineImagesInElement(baseDiv);
-
-        if (selectedStudentIds.length <= 1) {
-          setIsPreparingPrint(false);
-          setPrintingProgress({
-            current: 1,
-            total: 1,
-            studentName: customStudentName || selectedPrinterName,
-          });
-          const res = await sendPrintHtmlViaBridge({
-            printerName: selectedPrinterName,
-            jobTitle: `${exam.title}${customStudentName ? ` - ${customStudentName}` : ''}`,
-            html: buildDocumentHtml(baseDiv.innerHTML, bridgeStyles),
-            copies: bridgeCopies,
-            duplex: bridgeDuplexMode,
-          });
-          setPrintingProgress(null);
-          if (!res.ok) {
-            alert(`프린터 전송 실패: ${res.error || '알 수 없는 오류'}`);
-          } else {
-            setBridgePrintToast(`'${res.printer || selectedPrinterName}' 프린터로 전송 완료 (${res.pages || effectiveSelectedPages.size}쪽)`);
-            setTimeout(() => setBridgePrintToast(null), 4500);
-          }
-          return;
-        }
-
-        const selectedStudents = assignedStudents.filter(s => selectedStudentIds.includes(s.id));
-        setIsPreparingPrint(false);
-
-        const applyStudentFields = (root: HTMLElement, st: Student) => {
-          const nameCells = root.querySelectorAll('[data-field="student-name"]');
-          nameCells.forEach(cell => {
-            cell.textContent = st.name;
-          });
-          const classCells = root.querySelectorAll('[data-field="class-name"]');
-          classCells.forEach(cell => {
-            cell.textContent = st.grade || exam.grade || '';
-          });
-
-          if (nameCells.length === 0 && customStudentName) {
-            const walkAndReplace = (node: Node) => {
-              if (node.nodeType === Node.TEXT_NODE && node.nodeValue?.trim() === customStudentName.trim()) {
-                node.nodeValue = st.name;
-              } else {
-                node.childNodes.forEach(walkAndReplace);
-              }
-            };
-            walkAndReplace(root);
-          }
-        };
-
-        // v1.1.0+ 고속 일괄 경로: 2페이지~끝은 단 1회만 PDF/래스터화하고 학생별 1페이지만 교체해 개별 스테이플 Job 전송
-        const sheets = Array.from(baseDiv.querySelectorAll('.a4-print-sheet')) as HTMLElement[];
-        const restHasDynamicField = sheets.slice(1).some(s =>
-          s.querySelector('[data-field="student-name"], [data-field="class-name"]') !== null
-        );
-        if (isBridgeVersionAtLeast(bridgeVersion, '1.1.0') && sheets.length >= 1 && !restHasDynamicField) {
-          const firstTemplate = sheets[0];
-          const firstHasField =
-            firstTemplate.querySelector('[data-field="student-name"], [data-field="class-name"]') !== null ||
-            Boolean(customStudentName && firstTemplate.textContent?.includes(customStudentName.trim()));
-
-          const sharedRestInner = firstHasField
-            ? sheets.slice(1).map(s => s.outerHTML).join('')
-            : sheets.map(s => s.outerHTML).join('');
-          const sharedRestHtml = sharedRestInner ? buildDocumentHtml(sharedRestInner, bridgeStyles) : '';
-
-          const batchJobs = selectedStudents.map((st) => {
-            let firstSheetHtml = '';
-            if (firstHasField) {
-              const firstClone = firstTemplate.cloneNode(true) as HTMLElement;
-              applyStudentFields(firstClone, st);
-              firstSheetHtml = buildDocumentHtml(firstClone.outerHTML, bridgeStyles);
-            }
-            return {
-              jobTitle: `${exam.title} - ${st.name}`,
-              firstSheetHtml,
-            };
-          });
-
-          setPrintingProgress({
-            current: 1,
-            total: selectedStudents.length,
-            studentName: `${selectedStudents[0].name} 외 ${selectedStudents.length - 1}명 (고속 일괄 처리 중)`,
-          });
-
-          const batchRes = await sendPrintHtmlBatchViaBridge({
-            printerName: selectedPrinterName,
-            copies: 1,
-            duplex: bridgeDuplexMode,
-            sharedRestHtml,
-            jobs: batchJobs,
-          });
-
-          if (batchRes.ok) {
-            setPrintingProgress(null);
-            setBridgePrintToast(`'${selectedPrinterName}'로 ${selectedStudents.length}명 고속 개별 스테이플 전송 완료!`);
-            setTimeout(() => setBridgePrintToast(null), 5000);
-            return;
-          }
-          if (batchRes.status !== 404) {
-            setPrintingProgress(null);
-            alert(`일괄 인쇄 중 오류 발생: ${batchRes.error}`);
-            return;
-          }
-        }
-
-        let sentCount = 0;
-
-        for (let i = 0; i < selectedStudents.length; i++) {
-          if (cancelPrintRef.current) break;
-
-          const st = selectedStudents[i];
-          setPrintingProgress({
-            current: i + 1,
-            total: selectedStudents.length,
-            studentName: st.name,
-          });
-
-          const tempDiv = document.createElement('div');
-          tempDiv.innerHTML = baseDiv.innerHTML;
-          applyStudentFields(tempDiv, st);
-
-          const res = await sendPrintHtmlViaBridge({
-            printerName: selectedPrinterName,
-            jobTitle: `${exam.title} - ${st.name}`,
-            html: buildDocumentHtml(tempDiv.innerHTML, bridgeStyles),
-            copies: 1,
-            duplex: bridgeDuplexMode,
-          });
-          if (!res.ok) {
-            setPrintingProgress(null);
-            alert(`${st.name} 학생 인쇄 중 오류 발생 (${sentCount}/${selectedStudents.length}명 완료): ${res.error}`);
-            return;
-          }
-          sentCount++;
-        }
-
-        setPrintingProgress(null);
-        if (sentCount > 0) {
-          setBridgePrintToast(`'${selectedPrinterName}'로 ${sentCount}명 개별 스테이플 작업 전송 완료!`);
-          setTimeout(() => setBridgePrintToast(null), 5000);
-        }
-        return;
-      }
 
       // 1명 이하 인쇄 (단일 Print Job)
       if (selectedStudentIds.length <= 1) {
@@ -1656,7 +1458,7 @@ export default function ExamPrintModal({ isOpen, onClose, exam, students }: Exam
         <div className="no-print absolute top-3 right-3 z-10 px-2.5 py-1 rounded-full bg-violet-600/90 text-white text-[10px] font-bold shadow-md flex items-center gap-1 backdrop-blur-xs select-none">
           <BookOpen size={11} />
           <span>
-            {shouldRotate ? '뒷면 · 인쇄/PDF 시 180° 자동 회전' : '뒷면 · 책넘김(원본 그대로)'}
+            {shouldRotate ? '뒷면 · 인쇄/PDF 시 180° 뒤집기 적용' : '뒷면 · 좌우 책넘김(원본 정방향)'}
           </span>
         </div>
       </>
@@ -1861,23 +1663,12 @@ export default function ExamPrintModal({ isOpen, onClose, exam, students }: Exam
             </button>
           </div>
 
-          {bridgePrintToast && (
-            <div className="hidden xl:flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-400/40 text-emerald-300 text-[11px] font-black animate-in fade-in">
-              <CheckCircle2 size={14} className="shrink-0" />
-              <span className="max-w-[260px] truncate">{bridgePrintToast}</span>
-            </div>
-          )}
-
           {/* 인쇄 실행 버튼 */}
           <button
             type="button"
             onClick={handleTriggerPrint}
             disabled={isPreparingPrint || printingProgress !== null}
-            className={`px-5 py-2.5 active:scale-98 text-white text-xs font-black rounded-xl shadow-lg transition-all flex items-center gap-2 cursor-pointer disabled:opacity-60 ${
-              bridgeConnected && useBridgeDirectPrint && selectedPrinterName
-                ? 'bg-emerald-600 hover:bg-emerald-500 shadow-emerald-600/30'
-                : 'bg-violet-600 hover:bg-violet-500 shadow-violet-600/30'
-            }`}
+            className="px-5 py-2.5 bg-violet-600 hover:bg-violet-500 active:scale-98 text-white text-xs font-black rounded-xl shadow-lg shadow-violet-600/30 transition-all flex items-center gap-2 cursor-pointer disabled:opacity-60"
           >
             {isPreparingPrint ? (
               <>
@@ -1892,13 +1683,7 @@ export default function ExamPrintModal({ isOpen, onClose, exam, students }: Exam
             ) : (
               <>
                 <Printer size={16} />
-                {bridgeConnected && useBridgeDirectPrint && selectedPrinterName ? (
-                  selectedStudentIds.length > 1 ? (
-                    <span className="max-w-[240px] truncate">{selectedStudentIds.length}명 [{selectedPrinterName}] 일괄 바로 인쇄</span>
-                  ) : (
-                    <span className="max-w-[220px] truncate">[{selectedPrinterName}] 바로 인쇄</span>
-                  )
-                ) : selectedStudentIds.length > 1 ? (
+                {selectedStudentIds.length > 1 ? (
                   <span>학생 {selectedStudentIds.length}명 일괄 인쇄 (개별 스테이플 철)</span>
                 ) : (
                   <span>인쇄하기 (PDF 저장)</span>
@@ -1945,138 +1730,6 @@ export default function ExamPrintModal({ isOpen, onClose, exam, students }: Exam
         {/* 좌측 사이드바: 레이아웃 & 옵션 패널 (no-print) */}
         <aside className="no-print w-84 bg-slate-900/90 border-r border-slate-800 p-5 overflow-y-auto space-y-5 shrink-0 text-slate-200">
           
-          {/* 🖨️ 출력 프린터 직접 선택 (로컬 트레이 브릿지 연동) */}
-          <div className={`p-3.5 rounded-2xl border space-y-2.5 ${
-            bridgeConnected
-              ? 'bg-emerald-950/30 border-emerald-500/40'
-              : 'bg-slate-800/70 border-slate-700/80'
-          }`}>
-            <div className="flex items-center justify-between gap-2">
-              <label className="text-xs font-black text-slate-100 flex items-center gap-1.5">
-                <Printer size={14} className={bridgeConnected ? 'text-emerald-400' : 'text-slate-400'} />
-                <span>출력 프린터 선택</span>
-              </label>
-              <div className="flex items-center gap-1.5">
-                <span className={`text-[10px] font-black px-2 py-0.5 rounded-full border flex items-center gap-1 ${
-                  bridgeConnected
-                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                    : 'bg-slate-700/70 text-slate-400 border-slate-600'
-                }`}>
-                  <span className={`w-1.5 h-1.5 rounded-full ${bridgeConnected ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'}`} />
-                  {bridgeConnected ? `연결됨 (${bridgePrinters.length})` : '미실행'}
-                </span>
-                <button
-                  type="button"
-                  onClick={refreshBridgePrinters}
-                  disabled={bridgeChecking}
-                  className="p-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 transition-colors cursor-pointer disabled:opacity-50"
-                  title="내 PC 프린터 브릿지 다시 탐색"
-                >
-                  <RefreshCw size={12} className={bridgeChecking ? 'animate-spin' : ''} />
-                </button>
-              </div>
-            </div>
-
-            {bridgeConnected ? (
-              <div className="space-y-2">
-                <select
-                  value={selectedPrinterName}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    setSelectedPrinterName(val);
-                    try { localStorage.setItem('eduest_selected_printer_name', val); } catch {}
-                  }}
-                  className="w-full bg-slate-950/90 border border-emerald-500/40 rounded-xl px-2.5 py-2 text-xs font-bold text-white focus:outline-none focus:ring-2 focus:ring-emerald-500/40 cursor-pointer"
-                >
-                  {bridgePrinters.map((p) => (
-                    <option key={p.name} value={p.name}>
-                      {p.isDefault ? `★ ${p.name} (기본)` : p.name}
-                    </option>
-                  ))}
-                </select>
-
-                <div className="flex items-center justify-between gap-2 pt-0.5">
-                  <label className="text-[11px] font-bold text-slate-300 flex items-center gap-1.5 cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={useBridgeDirectPrint}
-                      onChange={(e) => {
-                        const next = e.target.checked;
-                        setUseBridgeDirectPrint(next);
-                        try { localStorage.setItem('eduest_use_bridge_direct_print', String(next)); } catch {}
-                      }}
-                      className="w-3.5 h-3.5 rounded accent-emerald-500 cursor-pointer"
-                    />
-                    <span>크롬 인쇄창 없이 바로 출력</span>
-                  </label>
-                </div>
-
-                {useBridgeDirectPrint && (
-                  <div className="grid grid-cols-3 gap-1.5 pt-1">
-                    <div className="col-span-2">
-                      <select
-                        value={bridgeDuplexMode}
-                        onChange={(e) => {
-                          const val = e.target.value as BridgeDuplexMode;
-                          setBridgeDuplexMode(val);
-                          try { localStorage.setItem('eduest_bridge_duplex_mode', val); } catch {}
-                        }}
-                        className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-[10.5px] font-bold text-slate-200 focus:outline-none cursor-pointer"
-                        title="프린터 드라이버 단면/양면 설정"
-                      >
-                        <option value="default">드라이버 기본값(스테이플 등)</option>
-                        <option value="simplex">단면 인쇄 강제</option>
-                        <option value="long">양면 (긴 쪽 책넘김)</option>
-                        <option value="short">양면 (짧은 쪽 위로넘김)</option>
-                      </select>
-                    </div>
-                    {selectedStudentIds.length <= 1 && (
-                      <div className="flex items-center bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 justify-between">
-                        <span className="text-[10px] text-slate-400 font-bold">매수</span>
-                        <input
-                          type="number"
-                          min={1}
-                          max={50}
-                          value={bridgeCopies}
-                          onChange={(e) => setBridgeCopies(Math.max(1, Math.min(50, Number(e.target.value) || 1)))}
-                          className="w-9 bg-transparent text-right text-[11px] font-black text-white focus:outline-none"
-                        />
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {!isBridgeVersionAtLeast(bridgeVersion, LATEST_PRINTER_BRIDGE_VERSION) && (
-                  <div className="pt-1">
-                    <a
-                      href={PRINTER_BRIDGE_DOWNLOAD_URL}
-                      download="EduestPrinterBridge.zip"
-                      className="w-full py-1.5 px-2.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/40 text-amber-200 text-[10.5px] font-black transition-all flex items-center justify-center gap-1.5"
-                      title="기존 트레이 브릿지를 종료한 뒤 압축을 풀고 새 버전을 실행하면 출력 속도가 대폭 빨라집니다."
-                    >
-                      <Download size={12} />
-                      <span>고속 엔진 v{LATEST_PRINTER_BRIDGE_VERSION} 업데이트 (.zip)</span>
-                    </a>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="space-y-2">
-                <p className="text-[10.5px] text-slate-400 leading-relaxed">
-                  현재는 <strong className="text-slate-200">브라우저 인쇄창</strong> 모드로 동작 중입니다. 아래 트레이 도우미 압축을 풀어 실행하면 작업표시줄 오른쪽에 상주하며 여기서 프린터를 바로 고를 수 있습니다.
-                </p>
-                <a
-                  href={PRINTER_BRIDGE_DOWNLOAD_URL}
-                  download="EduestPrinterBridge.zip"
-                  className="w-full py-2 px-3 rounded-xl bg-violet-600/20 hover:bg-violet-600/35 border border-violet-500/40 text-violet-200 text-[11px] font-black transition-all flex items-center justify-center gap-1.5"
-                >
-                  <Download size={13} />
-                  <span>Windows 트레이 도우미 받기 (.zip)</span>
-                </a>
-              </div>
-            )}
-          </div>
-
           {/* 👥 0. 배정 학생 인쇄 대상 선택기 (assignedStudents가 있을 때) */}
           {assignedStudents.length > 0 && (
             <div className="p-3.5 bg-violet-950/40 border border-violet-500/30 rounded-2xl space-y-2.5">
@@ -2520,7 +2173,7 @@ export default function ExamPrintModal({ isOpen, onClose, exam, students }: Exam
             </div>
           )}
 
-          {/* 2-2. 📖 양면 인쇄 넘김 방향 (책 넘김 180° 보정 / 원본 그대로 / 위로 넘김) */}
+          {/* 2-2. 📖 양면 인쇄 넘김 방향 (원본 정방향 책넘김 / 뒷면 180° 뒤집기 보정 / 위로 넘김) */}
           <div className="space-y-2.5 p-3 bg-slate-800/60 rounded-xl border border-slate-700/80 animate-in fade-in duration-150">
             <div className="flex items-center justify-between gap-1.5">
               <label className="text-[11px] font-black text-slate-300 flex items-center gap-1.5">
@@ -2529,17 +2182,17 @@ export default function ExamPrintModal({ isOpen, onClose, exam, students }: Exam
               </label>
               <span
                 className={`text-[10px] font-extrabold px-1.5 py-0.5 rounded border ${
-                  duplexBinding === 'long'
+                  duplexBinding === 'long_raw'
                     ? 'text-emerald-300 bg-emerald-500/15 border-emerald-500/30'
-                    : duplexBinding === 'long_raw'
+                    : duplexBinding === 'long'
                     ? 'text-violet-300 bg-violet-500/20 border-violet-500/30'
                     : 'text-slate-300 bg-slate-700/60 border-slate-600'
                 }`}
               >
-                {duplexBinding === 'long'
-                  ? '책 넘김 180° 보정 ON'
-                  : duplexBinding === 'long_raw'
-                  ? '책 넘김 (원본)'
+                {duplexBinding === 'long_raw'
+                  ? '책 넘김 (원본 정방향)'
+                  : duplexBinding === 'long'
+                  ? '180° 뒤집기 보정 ON'
                   : '위로 넘김'}
               </span>
             </div>
@@ -2547,24 +2200,24 @@ export default function ExamPrintModal({ isOpen, onClose, exam, students }: Exam
             <div className="space-y-1.5">
               {[
                 {
-                  key: 'long' as DuplexBindingType,
-                  title: '책 넘김 (뒷면 180° 자동 보정)',
-                  badge: '추천★',
-                  desc: '상하 반전 프린터·수동 양면에서도 옆으로 책처럼 넘김',
+                  key: 'long_raw' as DuplexBindingType,
+                  title: '책 넘김 (원본 정방향)',
+                  badge: '기본★',
+                  desc: '뒤집지 않고 원본 그대로 출력 (인쇄창 긴 가장자리 양면 시 좌우 넘김)',
                   icon: <BookOpen size={12} />,
                 },
                 {
-                  key: 'long_raw' as DuplexBindingType,
-                  title: '책 넘김 (원본 그대로)',
+                  key: 'long' as DuplexBindingType,
+                  title: '책 넘김 (뒷면 180° 뒤집기 보정)',
                   badge: null,
-                  desc: '프린터 드라이버가 이미 긴 가장자리 책넘김일 때',
+                  desc: '프린터 설정이 짧은쪽/수동양면이라 뒷면이 거꾸로 나올 때 사용',
                   icon: <BookOpen size={12} />,
                 },
                 {
                   key: 'short' as DuplexBindingType,
                   title: '위로 넘김 (달력형)',
                   badge: null,
-                  desc: '아래를 잡고 위로 넘겨 보는 시험지',
+                  desc: '아래를 잡고 위로 넘겨 보는 시험지 (인쇄창 짧은 가장자리 선택)',
                   icon: <FileText size={12} />,
                 },
               ].map((opt) => {
@@ -3288,7 +2941,7 @@ export default function ExamPrintModal({ isOpen, onClose, exam, students }: Exam
               • 인쇄 창에서 <strong>[대상: PDF로 저장]</strong> 또는 상단 <strong>[PDF 저장]</strong> 모두 선택한 양면 넘김 방향(180° 보정 포함)이 동일하게 적용됩니다.
             </p>
             <p className="text-[11px] text-violet-300/80 leading-normal">
-              • 화면에서는 정방향(0°)으로 오타를 편하게 검수하고, 실제 인쇄·PDF 시 뒷면(짝수 쪽)만 자동 회전됩니다.
+              • 기본(원본 정방향)은 뒤집지 않고 그대로 출력되며, 인쇄 창에서 <strong>[긴 가장자리로 넘기기]</strong> 선택 시 좌우 책넘김으로 인쇄됩니다. (프린터 설정상 뒷면이 거꾸로 나올 때만 <strong>180° 뒤집기 보정</strong>을 선택하세요.)
             </p>
           </div>
         </aside>
@@ -3308,9 +2961,10 @@ export default function ExamPrintModal({ isOpen, onClose, exam, students }: Exam
             {questionPages.map((pageQuestions, pageIdx) => {
               const pageNumber = pageIdx + 1;
               const isFirstPage = pageIdx === 0;
-              const isEvenPage = pageNumber % 2 === 0;
-              const shouldRotate = duplexBinding === 'long' && isEvenPage;
               const isPageIncluded = effectiveSelectedPages.has(pageNumber);
+              const printedOrder = printedPageOrderMap.get(pageNumber);
+              const isEvenPage = isPageIncluded && printedOrder !== undefined ? printedOrder % 2 === 0 : pageNumber % 2 === 0;
+              const shouldRotate = duplexBinding === 'long' && isEvenPage;
 
               return (
                 <div
@@ -3690,9 +3344,10 @@ export default function ExamPrintModal({ isOpen, onClose, exam, students }: Exam
             {includeAnswerKey &&
               answerPages.map((ansPage, ansPageIdx) => {
                 const currentGlobalPage = questionPages.length + ansPageIdx + 1;
-                const isEvenPage = currentGlobalPage % 2 === 0;
-                const shouldRotate = duplexBinding === 'long' && isEvenPage;
                 const isPageIncluded = effectiveSelectedPages.has(currentGlobalPage);
+                const printedOrder = printedPageOrderMap.get(currentGlobalPage);
+                const isEvenPage = isPageIncluded && printedOrder !== undefined ? printedOrder % 2 === 0 : currentGlobalPage % 2 === 0;
+                const shouldRotate = duplexBinding === 'long' && isEvenPage;
 
                 return (
                   <div
