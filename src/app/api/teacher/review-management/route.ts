@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { ExamPaper } from '@/app/api/test2/exam/route';
 import { StudentSubmission } from '@/app/api/test2/student-exams/route';
 import { google } from 'googleapis';
+import { requireMenuPermission } from '@/lib/teacherPermissionServer';
 import {
   deleteSubmissionByIdDb,
   getSpecialExamPapersDb,
@@ -63,6 +64,9 @@ async function deleteDriveFileSafely(fileId?: string) {
 
 export async function GET(req: NextRequest) {
   try {
+    const auth = await requireMenuPermission('reviewmgr', 'read');
+    if (!auth.ok) return auth.response;
+
     const { searchParams } = new URL(req.url);
     const studentId = searchParams.get('studentId');
     const mode = searchParams.get('mode'); // 'single_student' | 'special_exams' | 'summary'
@@ -226,6 +230,9 @@ export async function DELETE(req: NextRequest) {
 
 async function handleMutation(req: NextRequest) {
   try {
+    const auth = await requireMenuPermission('reviewmgr', 'write');
+    if (!auth.ok) return auth.response;
+
     const body = await req.json();
     const {
       action,

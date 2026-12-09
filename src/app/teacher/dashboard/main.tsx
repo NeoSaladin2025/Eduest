@@ -27,9 +27,15 @@ const GAS_LIBRARY_PROXY = "/api/gas/library";
 
 interface DashboardMainProps {
   onNavigate?: (menu: string) => void;
+  canEdit?: boolean;
+  canOpenExamMgr?: boolean;
 }
 
-export default function DashboardMain({ onNavigate }: DashboardMainProps) {
+export default function DashboardMain({
+  onNavigate,
+  canEdit = true,
+  canOpenExamMgr = true,
+}: DashboardMainProps) {
   const [adminName, setAdminName] = useState('');
   const [syncStatus, setSyncStatus] = useState<'idle' | 'loading' | 'success' | 'error'>('idle');
   const [syncMessage, setSyncMessage] = useState('');
@@ -48,6 +54,10 @@ export default function DashboardMain({ onNavigate }: DashboardMainProps) {
   }, []);
 
   const handleSyncLibrary = async () => {
+    if (!canEdit) {
+      alert('대시보드 동기화는 읽고쓰기 권한이 필요합니다.');
+      return;
+    }
     const gradeText = selectedGrade === 'ALL' ? '전체 학년' : selectedGrade;
     const modeText = isIncremental 
       ? '⚡ 빠른 증분 동기화 (약 1~2초)' 
@@ -202,11 +212,12 @@ export default function DashboardMain({ onNavigate }: DashboardMainProps) {
             <div className="space-y-2.5">
               <button
                 type="button"
-                onClick={() => setIsFolderMicroSyncOpen(true)}
-                className="w-full py-3.5 bg-gradient-to-r from-sky-500 to-blue-600 hover:from-sky-600 hover:to-blue-700 text-white rounded-[22px] font-black text-sm md:text-base flex items-center justify-center gap-2.5 transition-all active:scale-95 shadow-lg shadow-sky-200 group"
+                disabled={!canEdit}
+                onClick={() => canEdit && setIsFolderMicroSyncOpen(true)}
+                className="w-full py-3.5 bg-gradient-to-r from-sky-500 to-blue-600 hover:from-sky-600 hover:to-blue-700 disabled:from-slate-300 disabled:to-slate-300 disabled:cursor-not-allowed text-white rounded-[22px] font-black text-sm md:text-base flex items-center justify-center gap-2.5 transition-all active:scale-95 shadow-lg shadow-sky-200 disabled:shadow-none group"
               >
                 <FolderSync size={18} className="text-sky-100 group-hover:scale-110 transition-transform duration-300" />
-                <span>폴더 미세 동기화 (특정 폴더 + 하위)</span>
+                <span>{canEdit ? '폴더 미세 동기화 (특정 폴더 + 하위)' : '폴더 미세 동기화 (읽기 전용 잠금)'}</span>
                 <span className="px-2 py-0.5 rounded-full bg-white/20 text-[10px] font-black uppercase tracking-wider">
                   Folder
                 </span>
@@ -214,11 +225,12 @@ export default function DashboardMain({ onNavigate }: DashboardMainProps) {
 
               <button
                 type="button"
-                onClick={() => setIsPrecisionModalOpen(true)}
-                className="w-full py-3.5 bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-700 hover:to-indigo-700 text-white rounded-[22px] font-black text-sm md:text-base flex items-center justify-center gap-2.5 transition-all active:scale-95 shadow-lg shadow-indigo-200 group"
+                disabled={!canEdit}
+                onClick={() => canEdit && setIsPrecisionModalOpen(true)}
+                className="w-full py-3.5 bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-700 hover:to-indigo-700 disabled:from-slate-300 disabled:to-slate-300 disabled:cursor-not-allowed text-white rounded-[22px] font-black text-sm md:text-base flex items-center justify-center gap-2.5 transition-all active:scale-95 shadow-lg shadow-indigo-200 disabled:shadow-none group"
               >
                 <Target size={18} className="text-violet-200 group-hover:rotate-45 transition-transform duration-300" />
-                <span>특정 파일 세밀수정 (1초 즉시 교체)</span>
+                <span>{canEdit ? '특정 파일 세밀수정 (1초 즉시 교체)' : '특정 파일 세밀수정 (읽기 전용 잠금)'}</span>
                 <span className="px-2 py-0.5 rounded-full bg-white/20 text-[10px] font-black uppercase tracking-wider">
                   Precision
                 </span>
@@ -226,10 +238,12 @@ export default function DashboardMain({ onNavigate }: DashboardMainProps) {
 
               <button 
                 onClick={handleSyncLibrary}
-                disabled={syncStatus === 'loading'}
-                className="w-full py-3.5 bg-slate-900 hover:bg-black text-white rounded-[22px] font-black text-sm md:text-base flex items-center justify-center gap-2.5 transition-all active:scale-95 disabled:bg-slate-300 shadow-md"
+                disabled={!canEdit || syncStatus === 'loading'}
+                className="w-full py-3.5 bg-slate-900 hover:bg-black text-white rounded-[22px] font-black text-sm md:text-base flex items-center justify-center gap-2.5 transition-all active:scale-95 disabled:bg-slate-300 disabled:cursor-not-allowed shadow-md"
               >
-                {syncStatus === 'loading' ? (
+                {!canEdit ? (
+                  <>라이브러리 동기화 잠금 (읽기 전용)</>
+                ) : syncStatus === 'loading' ? (
                   <>동기화 중... <Loader2 className="animate-spin" size={18} /></>
                 ) : (
                   <>{selectedGrade === 'ALL' ? '전체' : selectedGrade} 라이브러리 전체 동기화 <ChevronRight size={18} /></>
@@ -241,8 +255,15 @@ export default function DashboardMain({ onNavigate }: DashboardMainProps) {
 
         {/* 🌟 2. 테스트 관리 & 실시간 모니터링 센터 진입 카드 */}
         <div 
-          onClick={() => onNavigate ? onNavigate('exammgr') : window.location.href = '/teacher'} 
-          className="group cursor-pointer"
+          onClick={() => {
+            if (!canOpenExamMgr) {
+              alert('테스트 출제 및 배정 메뉴 접근 권한이 없습니다.');
+              return;
+            }
+            if (onNavigate) onNavigate('exammgr');
+            else window.location.href = '/teacher';
+          }} 
+          className={`group ${canOpenExamMgr ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'}`}
         >
           <div className="p-10 h-full rounded-[45px] bg-gradient-to-br from-violet-600 to-indigo-700 text-white shadow-xl shadow-indigo-200/50 relative overflow-hidden transition-all hover:scale-[1.02] active:scale-[0.98]">
             <div className="absolute top-0 right-0 w-64 h-64 bg-white/20 blur-[80px] -mr-20 -mt-20"></div>

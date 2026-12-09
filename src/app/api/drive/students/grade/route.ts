@@ -1,8 +1,7 @@
 import { createClient } from '@supabase/supabase-js';
 import { google } from 'googleapis';
 import { NextResponse } from 'next/server';
-import { cookies } from 'next/headers';
-import { verifyAdminToken } from '@/lib/authUtils';
+import { requireMenuPermission } from '@/lib/teacherPermissionServer';
 
 // 1. Supabase 클라이언트 초기화
 const supabase = createClient(
@@ -59,13 +58,9 @@ function getPromotedGrade(currentGrade: string, high3Action: 'graduated' | 'keep
 
 export async function POST(req: Request) {
   try {
-    // 🛡️ 관리자 권한 확인
-    const cookieStore = await cookies();
-    const token = cookieStore.get('admin_session_token')?.value;
-    const session = verifyAdminToken(token);
-    if (!session || !session.adminName) {
-      return NextResponse.json({ error: '관리자 권한이 필요합니다. (로그인 필요)' }, { status: 401 });
-    }
+    // 🛡️ 관리자 권한 및 메뉴 쓰기 권한 확인
+    const auth = await requireMenuPermission('students', 'write');
+    if (!auth.ok) return auth.response;
 
     const body = await req.json();
     const {

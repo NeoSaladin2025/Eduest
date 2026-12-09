@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
+import { requireMenuPermission } from '@/lib/teacherPermissionServer';
 
 export const dynamic = 'force-dynamic';
 
@@ -70,6 +71,9 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
+    const auth = await requireMenuPermission('monitoring', 'write');
+    if (!auth.ok) return auth.response;
+
     const body = await req.json();
     const { scope = 'daily', studentIds, seedIfEmpty = false } = body;
 

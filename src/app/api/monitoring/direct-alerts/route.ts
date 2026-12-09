@@ -1,6 +1,7 @@
 import { createClient } from "@supabase/supabase-js";
 import { NextRequest, NextResponse } from "next/server";
 import { DirectAlertPayload } from "@/lib/directAlertTypes";
+import { requireMenuPermission } from "@/lib/teacherPermissionServer";
 
 function getSupabase() {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL!;
@@ -109,6 +110,9 @@ export async function POST(req: NextRequest) {
     const alerts = await getStoredAlerts();
 
     if (action === "send") {
+      const auth = await requireMenuPermission("monitoring", "write");
+      if (!auth.ok) return auth.response;
+
       const incoming: DirectAlertPayload[] = Array.isArray(body.alerts)
         ? body.alerts
         : body.alert
@@ -200,6 +204,9 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === "clear") {
+      const auth = await requireMenuPermission("monitoring", "write");
+      if (!auth.ok) return auth.response;
+
       const studentIds: string[] = Array.isArray(body.studentIds)
         ? body.studentIds
         : body.studentId

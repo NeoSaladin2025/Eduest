@@ -1,7 +1,6 @@
 import { createClient } from '@supabase/supabase-js';
 import { NextResponse } from 'next/server';
-import { cookies } from 'next/headers';
-import { verifyAdminToken } from '@/lib/authUtils';
+import { requireMenuPermission } from '@/lib/teacherPermissionServer';
 
 // 1️⃣ Supabase 클라이언트 초기화
 const supabase = createClient(
@@ -9,20 +8,11 @@ const supabase = createClient(
   process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
 );
 
-// [선생님 인증 헬퍼]
-async function checkAuth() {
-  const cookieStore = await cookies();
-  const token = cookieStore.get('admin_session_token')?.value;
-  return verifyAdminToken(token);
-}
-
 // [학생 목록 가져오기 - 교직원 전용]
 export async function GET() {
   try {
-    const session = await checkAuth();
-    if (!session || !session.adminName) {
-      return NextResponse.json({ error: '인증되지 않은 요청입니다. (로그인 필요)' }, { status: 401 });
-    }
+    const auth = await requireMenuPermission('students', 'read');
+    if (!auth.ok) return auth.response;
 
     // 2️⃣ 🔥 Supabase에서 모든 학생 목록 가져오기
     // 생성일(created_at) 기준으로 내림차순(최신순) 정렬!
@@ -48,10 +38,8 @@ export async function GET() {
 // 🚀 [학생 잠금 상태 업데이트 (PATCH)]
 export async function PATCH(req: Request) {
   try {
-    const session = await checkAuth();
-    if (!session || !session.adminName) {
-      return NextResponse.json({ error: '인증되지 않은 요청입니다. (로그인 필요)' }, { status: 401 });
-    }
+    const auth = await requireMenuPermission('students', 'write');
+    if (!auth.ok) return auth.response;
 
     const { studentId, isUnlocked } = await req.json();
 

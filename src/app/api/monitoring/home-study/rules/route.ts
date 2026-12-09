@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import { HomeStudyRulesConfig, DEFAULT_HOME_STUDY_RULES } from '@/lib/homeStudyTypes';
+import { requireMenuPermission } from '@/lib/teacherPermissionServer';
 
 const RULES_DRIVE_ID = 'home_study_rules';
 
@@ -47,6 +48,9 @@ export async function GET() {
 
 export async function POST(req: NextRequest) {
   try {
+    const auth = await requireMenuPermission('monitoring', 'write');
+    if (!auth.ok) return auth.response;
+
     const body = await req.json();
     const rules: HomeStudyRulesConfig = body.rules;
 

@@ -2,6 +2,7 @@ import { createClient } from "@supabase/supabase-js";
 import { NextRequest, NextResponse } from "next/server";
 import { ExamPaper } from "../exam/route";
 import { StudentSubmission } from "../student-exams/route";
+import { requireMenuPermission } from "@/lib/teacherPermissionServer";
 import {
   getExamPaperByIdDb,
   getExamPapersByIdsDb,
@@ -32,6 +33,9 @@ async function getStudentsMap(): Promise<Map<string, string>> {
 // GET: 서술형 채점 대기 중인 모든 문항 목록 조회 (대기 중인 제출 행만 경량 조회)
 export async function GET() {
   try {
+    const auth = await requireMenuPermission("exammgr", "read");
+    if (!auth.ok) return auth.response;
+
     const [pendingSubs, studentsMap] = await Promise.all([
       getPendingDescriptiveSubmissionsDb(),
       getStudentsMap(),
@@ -117,6 +121,9 @@ export async function GET() {
 // POST: 선생님의 서술형 채점 결과 확정 (정답 인정 / 오답 처리 + 모범답안 공개 여부)
 export async function POST(req: NextRequest) {
   try {
+    const auth = await requireMenuPermission("exammgr", "write");
+    if (!auth.ok) return auth.response;
+
     const body = await req.json();
     const { student_id, exam_id, question_id, is_correct, show_solution } = body;
 

@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { ExamPaper } from "../exam/route";
 import { areMathAnswersEquivalent } from "@/lib/mathFormulaUtils";
 import { canStudentAccessExam } from "@/lib/personalExamLock";
+import { requireMenuPermission } from "@/lib/teacherPermissionServer";
 import {
   getAllSubmissionSummariesDb,
   getAllSubmissionsDb,
@@ -381,6 +382,12 @@ export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
     const { studentId, examId, answers, questionTimes, proofImages, teacherGrading, submittedBy, currentRound, round, setIndex, setRound } = body; // answers: { [qId]: user_answer }, questionTimes: { [qId]: seconds }, proofImages: { [qId]: { drive_id, url } }
+
+    // 선생님 일괄 채점/강제 제출 요청일 때는 exammgr 쓰기 권한 검증 (학생 자체 응시 제출은 그대로 통과)
+    if (teacherGrading || submittedBy === "teacher") {
+      const auth = await requireMenuPermission("exammgr", "write");
+      if (!auth.ok) return auth.response;
+    }
     const rawRound = typeof currentRound === 'number' && currentRound > 0
       ? currentRound
       : (typeof round === 'number' && round > 0 ? round : 1);
@@ -672,6 +679,9 @@ export async function POST(req: NextRequest) {
 // PATCH: 선생님의 문항별 채점 결과 수동 수정 (맞음/틀림 토글 및 점수 실시간 재계산, 할부/다회차 round_history 완벽 지원)
 export async function PATCH(req: NextRequest) {
   try {
+    const auth = await requireMenuPermission("exammgr", "write");
+    if (!auth.ok) return auth.response;
+
     const body = await req.json();
     const { studentId, examId, questionId, isCorrect, setIndex, setRound, round } = body;
 

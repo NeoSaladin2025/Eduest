@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
+import { requireMenuPermission } from "@/lib/teacherPermissionServer";
 
 /** 시험 라이브러리용 GAS 배포 URL — Vercel에서는 `GAS_LIBRARY_WEBAPP_URL` 환경 변수로 덮어쓸 수 있음 */
 const DEFAULT_GAS_LIBRARY_URL =
@@ -68,6 +69,9 @@ async function purgeTwinsFromSupabase(): Promise<number> {
 }
 
 export async function POST(req: NextRequest) {
+  const auth = await requireMenuPermission("dashboard", "write");
+  if (!auth.ok) return auth.response;
+
   const target = process.env.GAS_LIBRARY_WEBAPP_URL || DEFAULT_GAS_LIBRARY_URL;
   let body: string;
   try {

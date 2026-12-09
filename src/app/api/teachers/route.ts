@@ -2,6 +2,7 @@ import { createClient } from '@supabase/supabase-js';
 import { NextResponse } from 'next/server';
 import { cookies } from 'next/headers';
 import { verifyAdminToken, hashPassword } from '@/lib/authUtils';
+import { removeTeacherPermissionsForManager } from '@/lib/teacherPermissionServer';
 
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL!;
 const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!;
@@ -26,6 +27,9 @@ export async function GET() {
     const session = await checkAdminAuth();
     if (!session || !session.adminName) {
       return NextResponse.json({ error: '인증되지 않은 요청입니다. (로그인 필요)' }, { status: 401 });
+    }
+    if (session.role !== 'SUPER_ADMIN') {
+      return NextResponse.json({ error: '선생님 관리 조회 권한이 없습니다. (최고 관리자 전용)' }, { status: 403 });
     }
 
     // 🔒 [보안 강화]: password 컬럼을 select에서 완전히 제외하여 절대 반환하지 않음!
@@ -264,6 +268,8 @@ export async function DELETE(req: Request) {
       console.error('Teacher delete error:', deleteError);
       return NextResponse.json({ error: deleteError.message }, { status: 500 });
     }
+
+    await removeTeacherPermissionsForManager(id);
 
     return NextResponse.json({ 
       success: true, 

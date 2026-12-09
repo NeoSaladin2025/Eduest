@@ -1,7 +1,6 @@
 import { createClient } from '@supabase/supabase-js';
 import { NextResponse } from 'next/server';
-import { cookies } from 'next/headers';
-import { verifyAdminToken } from '@/lib/authUtils';
+import { requireMenuPermission } from '@/lib/teacherPermissionServer';
 
 const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -38,13 +37,9 @@ export async function GET() {
 // POST: 수업 목록 및 사유/조치 저장 / 업데이트
 export async function POST(req: Request) {
   try {
-    // 🛡️ 교직원 관리자 권한 검증
-    const cookieStore = await cookies();
-    const token = cookieStore.get('admin_session_token')?.value;
-    const session = verifyAdminToken(token);
-    if (!session || !session.adminName) {
-      return NextResponse.json({ error: '관리자 권한이 필요합니다. (로그인 필요)' }, { status: 401 });
-    }
+    // 🛡️ 교직원 관리자 및 수업관리 쓰기 권한 검증
+    const auth = await requireMenuPermission('classes', 'write');
+    if (!auth.ok) return auth.response;
 
     const body = await req.json();
     const classes = body.classes || [];

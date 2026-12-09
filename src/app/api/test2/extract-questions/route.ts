@@ -2,6 +2,7 @@ import { google } from "googleapis";
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { extractQuestionData } from "@/lib/extractQuestionUtils";
+import { requireAnyMenuPermission } from "@/lib/teacherPermissionServer";
 
 const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -73,6 +74,12 @@ async function fetchHtmlContent(fileId: string): Promise<{ html: string | null; 
 
 export async function POST(req: NextRequest) {
   try {
+    const auth = await requireAnyMenuPermission([
+      { menuId: "exammgr", required: "read" },
+      { menuId: "testdatamgr", required: "read" },
+    ]);
+    if (!auth.ok) return auth.response;
+
     const body = await req.json();
     const { files } = body; // Array of { drive_id: string, name: string, question_image_drive_id?: string }
 

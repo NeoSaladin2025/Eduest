@@ -35,7 +35,7 @@ const QUICK_SCHOOLS = ['대치중', '역삼중', '도곡중', '휘문중', '단�
 const QUICK_EXAMS = ['1학기 중간고사', '1학기 기말고사', '2학기 중간고사', '2학기 기말고사', '전국연합학력평가', '수능 모의평가'];
 const QUICK_SPECIAL_TITLES = ['📢 학원 공식 휴원일', '📝 중간고사 직전 총정리 특강', '🔥 주말 집중 보강 클리닉', '🎯 전국 모의고사 실시', '☕ 전체 강사 회의', '👨‍👩‍👧 학부모 입시 설명회'];
 
-export default function ScheduleManagerMain() {
+export default function ScheduleManagerMain({ canEdit = true }: { canEdit?: boolean } = {}) {
   const [schedules, setSchedules] = useState<ScheduleItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -119,6 +119,10 @@ export default function ScheduleManagerMain() {
 
   // Save to Cloud and local
   const saveSchedulesToCloud = async (updated: ScheduleItem[]) => {
+    if (!canEdit) {
+      showToast('읽기 전용 모드에서는 일정을 저장할 수 없습니다.', 'warn');
+      return;
+    }
     setSchedules(updated);
     localStorage.setItem(SCHEDULES_STORAGE_KEY, JSON.stringify(updated));
 
@@ -139,6 +143,10 @@ export default function ScheduleManagerMain() {
 
   // Open Modal for Add
   const openAddModal = (type: ScheduleType, targetDate?: string) => {
+    if (!canEdit) {
+      showToast('읽기 전용 모드에서는 새 일정을 등록할 수 없습니다.', 'warn');
+      return;
+    }
     const d = targetDate || selectedDate;
     setEditingSchedule(null);
     setModalMode(type);
@@ -254,6 +262,10 @@ export default function ScheduleManagerMain() {
 
   // Delete
   const handleDeleteSchedule = (id: string) => {
+    if (!canEdit) {
+      showToast('읽기 전용 모드에서는 일정을 삭제할 수 없습니다.', 'warn');
+      return;
+    }
     if (!confirm('정말 이 일정을 삭제하시겠습니까?')) return;
     const updated = schedules.filter(s => s.id !== id);
     saveSchedulesToCloud(updated);
@@ -290,6 +302,7 @@ export default function ScheduleManagerMain() {
           setCurrentDate(new Date(curr.getFullYear(), curr.getMonth(), 1));
         }
       } else if (e.key === 'Enter') {
+        if (!canEdit) return;
         e.preventDefault();
         openAddModal('SPECIAL', selectedDate);
       }
@@ -297,7 +310,7 @@ export default function ScheduleManagerMain() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [selectedDate, currentDate, isModalOpen]);
+  }, [selectedDate, currentDate, isModalOpen, canEdit]);
 
   // Calendar calculations
   const year = currentDate.getFullYear();

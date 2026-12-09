@@ -1,9 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { supabase } from '@/lib/supabase';
+import { requireMenuPermission } from '@/lib/teacherPermissionServer';
 
 // 웹 UI 전용: Supabase에 아카이빙된 AI 분석 결과만 순수하게 조회/열람하는 경량 엔드포인트
 export async function GET(req: NextRequest) {
   try {
+    const auth = await requireMenuPermission('library_deep_analysis', 'read');
+    if (!auth.ok) return auth.response;
+
     const { searchParams } = new URL(req.url);
     const folderDriveId = searchParams.get('folderId');
 

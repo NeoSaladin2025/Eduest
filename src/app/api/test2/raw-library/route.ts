@@ -1,6 +1,7 @@
 import { createClient } from "@supabase/supabase-js";
 import { NextRequest, NextResponse } from "next/server";
 import { buildExamLibraryTree, ExamLibraryNode, ExamLibraryRow } from "@/lib/examLibraryTree";
+import { requireAnyMenuPermission } from "@/lib/teacherPermissionServer";
 
 const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -16,7 +17,8 @@ const EXCLUDED_IDS = [
   "test_bank_items_data",
   "test_twin_problems_data",
   "textbook_builder_list_data",
-  "textbook_builder_items_data"
+  "textbook_builder_items_data",
+  "teacher_menu_permissions_data"
 ];
 
 // 헬퍼: 1000개 행 제한 없이 특정 학년의 전체 데이터 수집 (페이지네이션)
@@ -64,6 +66,13 @@ async function fetchAllRowsForGrade(targetGrade: string): Promise<ExamLibraryRow
 
 export async function GET(req: NextRequest) {
   try {
+    const auth = await requireAnyMenuPermission([
+      { menuId: "testdatamgr", required: "read" },
+      { menuId: "textbookdatamgr", required: "read" },
+      { menuId: "dashboard", required: "read" },
+    ]);
+    if (!auth.ok) return auth.response;
+
     const { searchParams } = new URL(req.url);
     const grade = searchParams.get("grade") || "중3";
     const includeGradeRoot = searchParams.get("includeGradeRoot") === "1";

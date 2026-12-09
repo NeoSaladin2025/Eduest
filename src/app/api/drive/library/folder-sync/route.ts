@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { google } from "googleapis";
-import { cookies } from "next/headers";
-import { verifyAdminToken } from "@/lib/authUtils";
+import { requireMenuPermission } from "@/lib/teacherPermissionServer";
 
 export const maxDuration = 60;
 export const dynamic = "force-dynamic";
@@ -21,6 +20,7 @@ const EXCLUDED_IDS = new Set([
   "test_twin_problems_data",
   "textbook_builder_list_data",
   "textbook_builder_items_data",
+  "teacher_menu_permissions_data",
 ]);
 
 const supabase = createClient(
@@ -60,12 +60,6 @@ function getDriveClient() {
     console.error("Google Drive auth init error:", err);
     return null;
   }
-}
-
-async function checkAdminAuth() {
-  const cookieStore = await cookies();
-  const token = cookieStore.get("admin_session_token")?.value;
-  return verifyAdminToken(token);
 }
 
 function isTransientDriveError(err: unknown): boolean {
@@ -457,10 +451,8 @@ function computeSubtreeDiff(
 export async function POST(req: NextRequest) {
   const startedAt = Date.now();
   try {
-    const session = await checkAdminAuth();
-    if (!session || !session.adminName) {
-      return NextResponse.json({ success: false, error: "관리자 인증이 필요합니다." }, { status: 401 });
-    }
+    const auth = await requireMenuPermission("dashboard", "write");
+    if (!auth.ok) return auth.response;
 
     const drive = getDriveClient();
     if (!drive) {

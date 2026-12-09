@@ -1,5 +1,6 @@
 import { createClient } from '@supabase/supabase-js';
 import { NextResponse } from 'next/server';
+import { requireMenuPermission } from '@/lib/teacherPermissionServer';
 
 const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -56,9 +57,12 @@ export async function GET() {
   }
 }
 
-// POST: 학생 상단 메뉴 노출 설정 저장하기
+// POST: 학생 상단 메뉴 노출 설정 저장하기 (교직원 쓰기 권한 필수)
 export async function POST(req: Request) {
   try {
+    const auth = await requireMenuPermission('studentview', 'write');
+    if (!auth.ok) return auth.response;
+
     const body = await req.json();
     const config: StudentMenuConfig = {
       test: body.test ?? true,

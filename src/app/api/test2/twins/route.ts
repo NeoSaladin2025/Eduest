@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { getDriveClient, fetchHtmlContent, extractQuestionData } from "@/lib/extractQuestionUtils";
 import { TwinStoreData, FolderTwinData, TwinRoundData, TwinQuestionItem, DetectedTwinFolder } from "@/lib/twinTypes";
+import { requireAnyMenuPermission, requireMenuPermission } from "@/lib/teacherPermissionServer";
 
 const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -73,6 +74,12 @@ async function saveTwinStore(store: TwinStoreData) {
 // GET: 쌍둥이 데이터 조회 및 구글 드라이브 정밀 스캔
 export async function GET(req: NextRequest) {
   try {
+    const auth = await requireAnyMenuPermission([
+      { menuId: "testdatamgr", required: "read" },
+      { menuId: "exammgr", required: "read" },
+    ]);
+    if (!auth.ok) return auth.response;
+
     const { searchParams } = new URL(req.url);
     const grade = searchParams.get("grade") || "고1";
     const doScan = searchParams.get("scan") === "true";
@@ -191,6 +198,9 @@ export async function GET(req: NextRequest) {
 // POST: 특정 폴더 또는 선택 폴더의 쌍둥이 문제 고속 동기화
 export async function POST(req: NextRequest) {
   try {
+    const auth = await requireMenuPermission("testdatamgr", "write");
+    if (!auth.ok) return auth.response;
+
     const body = await req.json();
     const { action, parentFolderIds, grade } = body;
 

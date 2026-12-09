@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { google } from "googleapis";
-import { cookies } from "next/headers";
-import { verifyAdminToken } from "@/lib/authUtils";
+import { requireMenuPermission } from "@/lib/teacherPermissionServer";
 import { normalizeCircledNumber, extractQuestionData as parseQuestionFromHtml } from "@/lib/extractQuestionUtils";
 import {
   getAllExamPapersDb,
@@ -22,13 +21,6 @@ const supabase = createClient(
 const EXAM_PAPERS_RECORD_ID = "test2_exam_papers_data";
 const SUBMISSIONS_RECORD_ID = "test2_student_submissions_data";
 const TEST_BANK_ITEMS_RECORD_ID = "test_bank_items_data";
-
-// 🔐 관리자 인증 헬퍼
-async function checkAdminAuth() {
-  const cookieStore = await cookies();
-  const token = cookieStore.get("admin_session_token")?.value;
-  return verifyAdminToken(token);
-}
 
 // 🌐 Google Drive 클라이언트
 let driveClientInstance: any = null;
@@ -144,10 +136,8 @@ function evaluateAnswer(userAnswer: any, correctAnswer: string, subQuestions?: A
 
 export async function POST(req: NextRequest) {
   try {
-    const session = await checkAdminAuth();
-    if (!session || !session.adminName) {
-      return NextResponse.json({ success: false, error: "관리자 인증이 필요합니다." }, { status: 401 });
-    }
+    const auth = await requireMenuPermission("dashboard", "write");
+    if (!auth.ok) return auth.response;
 
     const body = await req.json();
     const { action } = body;

@@ -21,8 +21,19 @@ import {
   Menu,
   X,
   ChevronRight,
-  Microscope
+  Microscope,
+  Lock
 } from 'lucide-react';
+import ReadOnlyBanner from './ReadOnlyBanner';
+import {
+  getFirstAccessibleMenuId,
+  hasReadAccess,
+  hasWriteAccess,
+  isValidTeacherMenuId,
+  resolveTeacherPermissions,
+  type TeacherMenuId,
+  type TeacherMenuPermissionMap,
+} from '@/lib/teacherPermissions';
 
 // 🔗 하위 폴더 컴포넌트들 연동
 import DashboardMain from './dashboard/main';
@@ -61,6 +72,11 @@ interface NavGroup {
 export default function TeacherAdminPage() {
   const [adminName, setAdminName] = useState('');
   const [adminRole, setAdminRole] = useState('TEACHER');
+  const [permissions, setPermissions] = useState<TeacherMenuPermissionMap>(() =>
+    resolveTeacherPermissions(null, false)
+  );
+  const [permissionsLoaded, setPermissionsLoaded] = useState<boolean>(false);
+  const [permissionToast, setPermissionToast] = useState<string | null>(null);
   const [activeMenu, setActiveMenu] = useState('dashboard');
   const [pendingGradingCount, setPendingGradingCount] = useState<number>(0);
   const [isNotificationHubOpen, setIsNotificationHubOpen] = useState<boolean>(false);
@@ -73,10 +89,27 @@ export default function TeacherAdminPage() {
     group_exams: true,
   });
   const closeTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const toastTimerRef = useRef<NodeJS.Timeout | null>(null);
   
   const navRef = useRef<HTMLDivElement>(null);
 
   const isSuperAdmin = adminRole === 'SUPER_ADMIN';
+
+  const showPermissionToast = (msg: string) => {
+    setPermissionToast(msg);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
+      setPermissionToast(null);
+    }, 3500);
+  };
+
+  const navigateToMenu = (menuId: string) => {
+    if (isValidTeacherMenuId(menuId) && !hasReadAccess(permissions[menuId])) {
+      showPermissionToast('해당 메뉴에 대한 접근 권한이 없습니다.');
+      return;
+    }
+    setActiveMenu(menuId);
+  };
 
   const handleMouseEnterDropdown = (groupId: string) => {
     if (closeTimerRef.current) {
@@ -118,13 +151,86 @@ export default function TeacherAdminPage() {
       setAdminRole(storedRole);
     }
 
-    checkPendingGrading();
-    const interval = setInterval(checkPendingGrading, 30000); // 30초마다 폴링
+    let cancelled = false;
+    const loadPermissions = async () => {
+      try {
+        const res = await fetch('/api/teachers/my-permissions');
+        if (res.status === 401) {
+          window.location.href = '/';
+          return;
+        }
+        if (res.ok) {
+          const data = await res.json();
+          if (cancelled) return;
+          if (data.adminName) {
+            setAdminName(data.adminName);
+            localStorage.setItem('currentAdminName', data.adminName);
+          }
+          if (data.role) {
+            setAdminRole(data.role);
+            localStorage.setItem('currentAdminRole', data.role);
+          }
+          if (data.permissions) {
+            setPermissions(data.permissions);
+          }
+        }
+      } catch (e) {
+        console.error('Failed to load teacher permissions:', e);
+      } finally {
+        if (!cancelled) setPermissionsLoaded(true);
+      }
+    };
+    loadPermissions();
+
+    // 전역 403 읽기 전용 응답 안내 인터셉터
+    const origFetch = window.fetch.bind(window);
+    window.fetch = async (...args) => {
+      const response = await origFetch(...args);
+      try {
+        const reqUrl = typeof args[0] === 'string' ? args[0] : (args[0] as Request)?.url || '';
+        if (response.status === 403 && reqUrl.includes('/api/')) {
+          const cloned = response.clone();
+          const errBody = await cloned.json().catch(() => null);
+          showPermissionToast(
+            errBody?.error || '이 메뉴에 대한 수정(쓰기) 권한이 없습니다.'
+          );
+        }
+      } catch {
+        // ignore clone parse errors
+      }
+      return response;
+    };
+
     return () => {
-      clearInterval(interval);
+      cancelled = true;
+      window.fetch = origFetch;
       if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     };
   }, []);
+
+  // 통합 알림(서술형 채점 대기) 폴링은 exammgr 접근 가능 시에만 수행 (Egress 절감)
+  const canAccessExamNotifications = permissionsLoaded && hasReadAccess(permissions.exammgr);
+  useEffect(() => {
+    if (!canAccessExamNotifications) {
+      setPendingGradingCount(0);
+      return;
+    }
+    checkPendingGrading();
+    const interval = setInterval(checkPendingGrading, 30000);
+    return () => clearInterval(interval);
+  }, [canAccessExamNotifications]);
+
+  // 현재 활성 메뉴가 접근 불가로 변경/설정된 경우 첫 번째 허용 메뉴로 자동 이동
+  useEffect(() => {
+    if (!permissionsLoaded) return;
+    if (isValidTeacherMenuId(activeMenu) && !hasReadAccess(permissions[activeMenu])) {
+      const fallback = getFirstAccessibleMenuId(permissions);
+      if (fallback) {
+        setActiveMenu(fallback);
+      }
+    }
+  }, [permissionsLoaded, permissions, activeMenu]);
 
   // 드롭다운 외부 클릭 시 닫기
   useEffect(() => {
@@ -150,7 +256,7 @@ export default function TeacherAdminPage() {
   }, []);
 
   // 네비게이션 그룹 구조 (가로 스크롤 제거 & 3~4개 카테고리로 압축)
-  const navGroups: NavGroup[] = [
+  const allNavGroups: NavGroup[] = [
     {
       id: 'dashboard',
       label: '대시보드',
@@ -260,6 +366,35 @@ export default function TeacherAdminPage() {
     },
   ];
 
+  // 권한 및 역할(SUPER_ADMIN 전용 선생님 관리) 기반 네비게이션 필터링
+  const navGroups: NavGroup[] = allNavGroups.reduce<NavGroup[]>((acc, group) => {
+    if (!group.children) {
+      if (isValidTeacherMenuId(group.id) && !hasReadAccess(permissions[group.id])) {
+        return acc;
+      }
+      acc.push(group);
+      return acc;
+    }
+
+    const visibleChildren = group.children.filter((sub) => {
+      if (sub.id === 'staff_management') {
+        return isSuperAdmin;
+      }
+      return isValidTeacherMenuId(sub.id) ? hasReadAccess(permissions[sub.id]) : true;
+    });
+
+    if (visibleChildren.length > 0) {
+      acc.push({ ...group, children: visibleChildren });
+    }
+    return acc;
+  }, []);
+
+  const activePermissionLevel = isValidTeacherMenuId(activeMenu)
+    ? permissions[activeMenu]
+    : 'read';
+  const isActiveMenuEditable = isSuperAdmin || hasWriteAccess(activePermissionLevel);
+  const firstAccessibleMenu = getFirstAccessibleMenuId(permissions);
+
   // 현재 활성화된 메뉴명 반환 (모바일 헤더 표시용)
   const getActiveMenuLabel = () => {
     for (const group of navGroups) {
@@ -274,6 +409,16 @@ export default function TeacherAdminPage() {
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 font-sans flex flex-col">
+
+      {/* 🔒 권한 안내 토스트 */}
+      {permissionToast && (
+        <div className="fixed top-20 right-6 z-[250] animate-in slide-in-from-top-3 fade-in duration-150">
+          <div className="px-4 py-3 rounded-2xl shadow-xl border bg-amber-600 text-white border-amber-500 flex items-center gap-2 text-xs font-black">
+            <Lock size={15} />
+            <span>{permissionToast}</span>
+          </div>
+        </div>
+      )}
       
       {/* 1. 상단 GNB (반응형 최적화 & 대형 화면 가로 메뉴 + 모바일/태블릿 햄버거 메뉴) */}
       <nav 
@@ -285,10 +430,14 @@ export default function TeacherAdminPage() {
           <div 
             className="flex items-center gap-2.5 group cursor-pointer shrink-0" 
             onClick={() => {
-              setActiveMenu('dashboard');
+              if (hasReadAccess(permissions.dashboard)) {
+                setActiveMenu('dashboard');
+              } else if (firstAccessibleMenu) {
+                setActiveMenu(firstAccessibleMenu);
+              }
               setOpenDropdown(null);
             }}
-            title="대시보드 홈으로 이동"
+            title="홈으로 이동"
           >
             <div className="w-9 h-9 bg-indigo-600 rounded-xl flex items-center justify-center shadow-md shadow-indigo-200 group-hover:scale-105 transition-all">
               <UserCheck className="text-white" size={20} />
@@ -403,15 +552,28 @@ export default function TeacherAdminPage() {
                                 {sub.icon}
                               </div>
                               <div className="min-w-0 flex-1">
-                                <div className="flex items-center justify-between">
+                                <div className="flex items-center justify-between gap-1.5">
                                   <span className={`text-xs font-bold leading-tight ${isSubActive ? 'text-indigo-900 font-black' : 'text-slate-800'}`}>
                                     {sub.label}
                                   </span>
-                                  {sub.id === 'exammgr' && pendingGradingCount > 0 && (
-                                    <span className="px-1.5 py-0.2 rounded-full bg-rose-500 text-white text-[9px] font-black">
-                                      {pendingGradingCount}
-                                    </span>
-                                  )}
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    {!isSuperAdmin && isValidTeacherMenuId(sub.id) && (
+                                      <span
+                                        className={`px-1.5 py-0.2 rounded-md text-[9px] font-black border ${
+                                          hasWriteAccess(permissions[sub.id])
+                                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                            : 'bg-amber-50 text-amber-700 border-amber-200'
+                                        }`}
+                                      >
+                                        {hasWriteAccess(permissions[sub.id]) ? '쓰기' : '읽기 전용'}
+                                      </span>
+                                    )}
+                                    {sub.id === 'exammgr' && pendingGradingCount > 0 && (
+                                      <span className="px-1.5 py-0.2 rounded-full bg-rose-500 text-white text-[9px] font-black">
+                                        {pendingGradingCount}
+                                      </span>
+                                    )}
+                                  </div>
                                 </div>
                                 {sub.desc && (
                                   <p className="text-[10px] text-slate-400 font-normal leading-tight mt-0.5 truncate">
@@ -434,37 +596,39 @@ export default function TeacherAdminPage() {
         {/* 우측 알림 버튼 & 관리자 프로필 & 모바일 햄버거 메뉴 & 로그아웃 */}
         <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
           
-          {/* 🔔 [통합 알림 센터] 버튼 */}
-          <button
-            type="button"
-            onClick={() => setIsNotificationHubOpen(true)}
-            className={`flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-2 rounded-2xl border text-xs font-bold transition-all cursor-pointer ${
-              pendingGradingCount > 0
-                ? 'bg-rose-50/90 border-rose-300 text-rose-700 hover:bg-rose-100 shadow-sm shadow-rose-100'
-                : 'bg-slate-50 border-slate-200/90 text-slate-600 hover:bg-slate-100/80'
-            }`}
-            title="통합 알림 센터 열기"
-          >
-            <div className="relative">
-              <Bell 
-                size={16} 
-                className={pendingGradingCount > 0 ? 'text-rose-600 animate-bounce' : 'text-slate-400'} 
-              />
-              {pendingGradingCount > 0 && (
-                <span className="absolute -top-1 -right-1 w-2 h-2 rounded-full bg-rose-500 ring-2 ring-white"></span>
+          {/* 🔔 [통합 알림 센터] 버튼 (테스트 출제 및 배정 권한 연동) */}
+          {canAccessExamNotifications && (
+            <button
+              type="button"
+              onClick={() => setIsNotificationHubOpen(true)}
+              className={`flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-2 rounded-2xl border text-xs font-bold transition-all cursor-pointer ${
+                pendingGradingCount > 0
+                  ? 'bg-rose-50/90 border-rose-300 text-rose-700 hover:bg-rose-100 shadow-sm shadow-rose-100'
+                  : 'bg-slate-50 border-slate-200/90 text-slate-600 hover:bg-slate-100/80'
+              }`}
+              title="통합 알림 센터 열기"
+            >
+              <div className="relative">
+                <Bell 
+                  size={16} 
+                  className={pendingGradingCount > 0 ? 'text-rose-600 animate-bounce' : 'text-slate-400'} 
+                />
+                {pendingGradingCount > 0 && (
+                  <span className="absolute -top-1 -right-1 w-2 h-2 rounded-full bg-rose-500 ring-2 ring-white"></span>
+                )}
+              </div>
+              <span className="font-extrabold text-[12px] md:text-xs hidden sm:inline">통합 알림</span>
+              {pendingGradingCount > 0 ? (
+                <span className="px-1.5 sm:px-2 py-0.5 bg-rose-600 text-white rounded-full text-[10px] font-black animate-pulse">
+                  {pendingGradingCount}건
+                </span>
+              ) : (
+                <span className="px-1.5 py-0.2 bg-slate-200 text-slate-500 rounded-full text-[10px] font-bold">
+                  0
+                </span>
               )}
-            </div>
-            <span className="font-extrabold text-[12px] md:text-xs hidden sm:inline">통합 알림</span>
-            {pendingGradingCount > 0 ? (
-              <span className="px-1.5 sm:px-2 py-0.5 bg-rose-600 text-white rounded-full text-[10px] font-black animate-pulse">
-                {pendingGradingCount}건
-              </span>
-            ) : (
-              <span className="px-1.5 py-0.2 bg-slate-200 text-slate-500 rounded-full text-[10px] font-bold">
-                0
-              </span>
-            )}
-          </button>
+            </button>
+          )}
 
           {/* 👑 교직원/선생님 계정 관리 퀵 버튼 (원장님 곽명용 / Super Admin 전용 - 태블릿/데스크톱) */}
           {isSuperAdmin && (
@@ -526,116 +690,145 @@ export default function TeacherAdminPage() {
 
       {/* 2. 메인 콘텐츠 영역 */}
       <main className="flex-1 flex flex-col overflow-hidden relative">
-        <div className="w-full h-full animate-in fade-in duration-300">
+        {!permissionsLoaded ? (
+          <div className="flex-1 flex flex-col items-center justify-center gap-3 text-slate-400">
+            <div className="w-8 h-8 border-3 border-indigo-600 border-t-transparent rounded-full animate-spin" />
+            <span className="text-xs font-bold">메뉴 권한을 확인하고 있습니다...</span>
+          </div>
+        ) : !firstAccessibleMenu ? (
+          <div className="flex-1 flex flex-col items-center justify-center p-8 text-center gap-3">
+            <div className="w-14 h-14 rounded-2xl bg-rose-50 text-rose-500 flex items-center justify-center border border-rose-200">
+              <Lock size={26} />
+            </div>
+            <h2 className="text-lg font-black text-slate-800">접근 가능한 메뉴가 없습니다</h2>
+            <p className="text-xs text-slate-500 max-w-md">
+              현재 계정에 허용된 메뉴가 없습니다. 원장님(최고 관리자)에게 메뉴 접근 권한을 요청해 주세요.
+            </p>
+          </div>
+        ) : (
+        <div className="w-full h-full flex flex-col animate-in fade-in duration-300">
+          {!isActiveMenuEditable && <ReadOnlyBanner menuLabel={getActiveMenuLabel()} />}
+          <div className="flex-1 min-h-0 relative">
           
           {/* ✅ 대시보드 */}
-          {activeMenu === 'dashboard' && (
+          {activeMenu === 'dashboard' && hasReadAccess(permissions.dashboard) && (
             <div className="p-8 max-w-[1600px] mx-auto overflow-y-auto h-full">
-              <DashboardMain onNavigate={(menu: string) => setActiveMenu(menu)} />
+              <DashboardMain
+                onNavigate={(menu: string) => navigateToMenu(menu)}
+                canEdit={hasWriteAccess(permissions.dashboard)}
+                canOpenExamMgr={hasReadAccess(permissions.exammgr)}
+              />
             </div>
           )}
 
           {/* ✅ 학생 관리 */}
-          {activeMenu === 'students' && (
+          {activeMenu === 'students' && hasReadAccess(permissions.students) && (
             <div className="w-full h-full bg-white overflow-y-auto">
               <StudentManagerMain />
             </div>
           )}
 
           {/* ✅ 학생화면 관리 */}
-          {activeMenu === 'studentview' && (
+          {activeMenu === 'studentview' && hasReadAccess(permissions.studentview) && (
             <div className="w-full h-full bg-white overflow-y-auto">
-              <StudentViewManagerMain />
+              <StudentViewManagerMain canEdit={hasWriteAccess(permissions.studentview)} />
             </div>
           )}
 
           {/* ✅ 수업관리 (달력형 수업/출석/숙제 관리) */}
-          {activeMenu === 'classes' && (
+          {activeMenu === 'classes' && hasReadAccess(permissions.classes) && (
             <div className="w-full h-full bg-white overflow-hidden">
-              <ClassManagerMain />
+              <ClassManagerMain canEdit={hasWriteAccess(permissions.classes)} />
             </div>
           )}
 
           {/* ✅ 복습관리 (학생별 복습 현황 모니터링 & 스페셜 테스트 제작/인증샷 확인) */}
-          {activeMenu === 'reviewmgr' && (
+          {activeMenu === 'reviewmgr' && hasReadAccess(permissions.reviewmgr) && (
             <div className="w-full h-full bg-slate-50 overflow-y-auto">
               <ReviewManagerMain />
             </div>
           )}
 
           {/* ✅ 테스트 관리 (시험지 제작 및 배정) */}
-          {activeMenu === 'exammgr' && (
+          {activeMenu === 'exammgr' && hasReadAccess(permissions.exammgr) && (
             <div className="w-full h-full bg-slate-50 overflow-y-auto">
-              <ExamManagerMain onNavigate={(menu: string) => setActiveMenu(menu)} />
+              <ExamManagerMain onNavigate={(menu: string) => navigateToMenu(menu)} />
             </div>
           )}
 
           {/* ✅ 교재자료 관리 (원천문항 기반 대/소단원 교재 빌딩) */}
-          {activeMenu === 'textbookdatamgr' && (
+          {activeMenu === 'textbookdatamgr' && hasReadAccess(permissions.textbookdatamgr) && (
             <div className="w-full h-full bg-slate-50 overflow-y-auto">
               <TextbookDataManagerMain />
             </div>
           )}
 
           {/* ✅ 테스트자료 관리 (원천DB 선별 및 시험DB 구축) */}
-          {activeMenu === 'testdatamgr' && (
+          {activeMenu === 'testdatamgr' && hasReadAccess(permissions.testdatamgr) && (
             <div className="w-full h-full bg-slate-50 overflow-y-auto">
               <TestDataManagerMain />
             </div>
           )}
 
           {/* ✅ 일정 관리 (학사일정 & 주요일정 포스트잇) */}
-          {activeMenu === 'schedule' && (
+          {activeMenu === 'schedule' && hasReadAccess(permissions.schedule) && (
             <div className="w-full h-full bg-white overflow-hidden">
-              <ScheduleManagerMain />
+              <ScheduleManagerMain canEdit={hasWriteAccess(permissions.schedule)} />
             </div>
           )}
 
           {/* ✅ 컨텐츠 관리 - 인강 관리 */}
-          {activeMenu === 'videomgr' && (
+          {activeMenu === 'videomgr' && hasReadAccess(permissions.videomgr) && (
             <div className="w-full h-full bg-slate-50 overflow-y-auto">
               <VideoManagerMain />
             </div>
           )}
 
           {/* ✅ 공지사항 */}
-          {activeMenu === 'notices' && (
+          {activeMenu === 'notices' && hasReadAccess(permissions.notices) && (
             <div className="flex flex-col items-center justify-center h-full text-slate-300 italic font-medium text-lg">
                Under Construction... ❤️
             </div>
           )}
 
           {/* ✅ 실시간 모니터링 독립 센터 */}
-          {activeMenu === 'monitoring' && (
+          {activeMenu === 'monitoring' && hasReadAccess(permissions.monitoring) && (
             <div className="w-full h-full bg-slate-50 overflow-y-auto">
               <MonitoringCenterMain />
             </div>
           )}
 
           {/* 🔬 라이브러리 정밀 분석 독립 센터 */}
-          {activeMenu === 'library_deep_analysis' && (
+          {activeMenu === 'library_deep_analysis' && hasReadAccess(permissions.library_deep_analysis) && (
             <div className="w-full h-full bg-slate-50 overflow-y-auto">
               <LibraryDeepAnalysisMain />
             </div>
           )}
+          </div>
         </div>
+        )}
       </main>
 
-      {/* 🌟 신규 통합 알림 센터 모달 (Notification Hub) */}
-      <NotificationHubModal
-        isOpen={isNotificationHubOpen}
-        onClose={() => setIsNotificationHubOpen(false)}
-        pendingGradingCount={pendingGradingCount}
-        onGradedChange={(cnt) => setPendingGradingCount(cnt)}
-        adminName={adminName}
-      />
+      {/* 🌟 신규 통합 알림 센터 모달 (Notification Hub - 테스트 출제 및 배정 권한 연동) */}
+      {canAccessExamNotifications && (
+        <NotificationHubModal
+          isOpen={isNotificationHubOpen}
+          onClose={() => setIsNotificationHubOpen(false)}
+          pendingGradingCount={pendingGradingCount}
+          onGradedChange={(cnt) => setPendingGradingCount(cnt)}
+          adminName={adminName}
+          canEdit={hasWriteAccess(permissions.exammgr)}
+        />
+      )}
 
-      {/* 👑 교직원(선생님) 계정 관리 모달 */}
-      <StaffManagerModal
-        isOpen={isStaffModalOpen}
-        onClose={() => setIsStaffModalOpen(false)}
-        currentAdminName={adminName}
-      />
+      {/* 👑 교직원(선생님) 계정 관리 모달 (최고 관리자 전용) */}
+      {isSuperAdmin && (
+        <StaffManagerModal
+          isOpen={isStaffModalOpen}
+          onClose={() => setIsStaffModalOpen(false)}
+          currentAdminName={adminName}
+        />
+      )}
 
       {/* 📱 모바일/태블릿 사이드 네비게이션 드로어 (xl:hidden) */}
       {isMobileMenuOpen && (
@@ -788,15 +981,28 @@ export default function TeacherAdminPage() {
                                 {sub.icon}
                               </div>
                               <div className="min-w-0 flex-1">
-                                <div className="flex items-center justify-between">
+                                <div className="flex items-center justify-between gap-1.5">
                                   <span className={`text-xs ${isSubActive ? 'font-black text-indigo-900' : 'font-bold text-slate-800'}`}>
                                     {sub.label}
                                   </span>
-                                  {sub.id === 'exammgr' && pendingGradingCount > 0 && (
-                                    <span className="px-1.5 py-0.2 rounded-full bg-rose-500 text-white text-[9px] font-black">
-                                      {pendingGradingCount}
-                                    </span>
-                                  )}
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    {!isSuperAdmin && isValidTeacherMenuId(sub.id) && (
+                                      <span
+                                        className={`px-1.5 py-0.2 rounded-md text-[9px] font-black border ${
+                                          hasWriteAccess(permissions[sub.id])
+                                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                            : 'bg-amber-50 text-amber-700 border-amber-200'
+                                        }`}
+                                      >
+                                        {hasWriteAccess(permissions[sub.id]) ? '쓰기' : '읽기 전용'}
+                                      </span>
+                                    )}
+                                    {sub.id === 'exammgr' && pendingGradingCount > 0 && (
+                                      <span className="px-1.5 py-0.2 rounded-full bg-rose-500 text-white text-[9px] font-black">
+                                        {pendingGradingCount}
+                                      </span>
+                                    )}
+                                  </div>
                                 </div>
                                 {sub.desc && (
                                   <p className="text-[10px] text-slate-400 truncate mt-0.5">{sub.desc}</p>
@@ -814,22 +1020,24 @@ export default function TeacherAdminPage() {
 
             {/* 드로어 하단 푸터 (알림 & 로그아웃) */}
             <div className="p-4 border-t border-slate-100 bg-slate-50/80 flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => {
-                  setIsMobileMenuOpen(false);
-                  setIsNotificationHubOpen(true);
-                }}
-                className="flex-1 flex items-center justify-center gap-1.5 py-2.5 bg-white border border-slate-200 text-slate-700 rounded-xl text-xs font-bold hover:bg-slate-100 transition-colors cursor-pointer"
-              >
-                <Bell size={14} className={pendingGradingCount > 0 ? 'text-rose-600' : 'text-slate-400'} />
-                <span>통합 알림</span>
-                {pendingGradingCount > 0 && (
-                  <span className="px-1.5 py-0.2 rounded-full bg-rose-600 text-white text-[9px] font-black">
-                    {pendingGradingCount}
-                  </span>
-                )}
-              </button>
+              {canAccessExamNotifications && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsMobileMenuOpen(false);
+                    setIsNotificationHubOpen(true);
+                  }}
+                  className="flex-1 flex items-center justify-center gap-1.5 py-2.5 bg-white border border-slate-200 text-slate-700 rounded-xl text-xs font-bold hover:bg-slate-100 transition-colors cursor-pointer"
+                >
+                  <Bell size={14} className={pendingGradingCount > 0 ? 'text-rose-600' : 'text-slate-400'} />
+                  <span>통합 알림</span>
+                  {pendingGradingCount > 0 && (
+                    <span className="px-1.5 py-0.2 rounded-full bg-rose-600 text-white text-[9px] font-black">
+                      {pendingGradingCount}
+                    </span>
+                  )}
+                </button>
+              )}
 
               <button
                 type="button"

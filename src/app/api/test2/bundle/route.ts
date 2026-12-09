@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { ExamPaper } from "../exam/route";
 import { isPersonalOnlyExam } from "@/lib/personalExamLock";
 import { getAllExamPapersDb, upsertExamPapersDb } from "@/lib/test2DbStore";
+import { requireMenuPermission } from "@/lib/teacherPermissionServer";
 
 const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -115,6 +116,9 @@ export async function GET(req: NextRequest) {
 // POST: 새 묶음 생성 또는 기존 묶음 수정
 export async function POST(req: NextRequest) {
   try {
+    const auth = await requireMenuPermission("exammgr", "write");
+    if (!auth.ok) return auth.response;
+
     const body = await req.json();
     const { id, title, grade, description, items, assigned_student_ids } = body;
 
@@ -214,6 +218,9 @@ export async function POST(req: NextRequest) {
 // DELETE: 묶음 삭제
 export async function DELETE(req: NextRequest) {
   try {
+    const auth = await requireMenuPermission("exammgr", "write");
+    if (!auth.ok) return auth.response;
+
     const { searchParams } = new URL(req.url);
     const bundleId = searchParams.get("bundleId");
 
@@ -239,6 +246,9 @@ export async function DELETE(req: NextRequest) {
 // PUT: 학생 배정만 업데이트
 export async function PUT(req: NextRequest) {
   try {
+    const auth = await requireMenuPermission("exammgr", "write");
+    if (!auth.ok) return auth.response;
+
     const body = await req.json();
     const { bundleId, studentIds } = body;
 

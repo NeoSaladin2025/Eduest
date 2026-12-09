@@ -58,7 +58,7 @@ const DEFAULT_ACTIONS: SuggestionItem[] = [
   { id: 'a5', text: '숙제 프린트 별도 발송', count: 6 },
 ];
 
-export default function ClassManagerMain() {
+export default function ClassManagerMain({ canEdit = true }: { canEdit?: boolean } = {}) {
   const [classes, setClasses] = useState<ClassItem[]>([]);
   const [allStudents, setAllStudents] = useState<StudentBasicInfo[]>([]);
   const [loading, setLoading] = useState(true);
@@ -248,6 +248,10 @@ export default function ClassManagerMain() {
     newReasons?: SuggestionItem[],
     newActions?: SuggestionItem[]
   ) => {
+    if (!canEdit) {
+      showToast('읽기 전용 모드에서는 수업/출석 데이터를 저장할 수 없습니다.', 'warn');
+      return;
+    }
     const curReasons = newReasons || reasons;
     const curActions = newActions || actions;
 
@@ -281,7 +285,7 @@ export default function ClassManagerMain() {
     } finally {
       setSaving(false);
     }
-  }, [reasons, actions]);
+  }, [reasons, actions, canEdit]);
 
   const handleSaveReasons = (updatedReasons: SuggestionItem[]) => {
     setReasons(updatedReasons);
@@ -536,6 +540,7 @@ export default function ClassManagerMain() {
 
       // Enter 키로 수업 빠른 등록
       if (e.key === 'Enter') {
+        if (!canEdit) return;
         e.preventDefault();
         setEditingClass(null);
         setIsClassModalOpen(true);
@@ -544,6 +549,7 @@ export default function ClassManagerMain() {
 
       // ⌨️ Del 키로 해당 날짜 전체 수업 삭제
       if (e.key === 'Delete' || e.key === 'Del') {
+        if (!canEdit) return;
         e.preventDefault();
         handleDeleteDateClasses(selectedDate);
         return;
@@ -553,6 +559,7 @@ export default function ClassManagerMain() {
         e.preventDefault();
         handleCopyDateClasses(selectedDate);
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+        if (!canEdit) return;
         e.preventDefault();
         handlePasteClassesToDate(selectedDate);
       }
@@ -570,6 +577,7 @@ export default function ClassManagerMain() {
     isAbsenteeModalOpen,
     isScheduleModalOpen,
     activeClassId,
+    canEdit,
   ]);
 
   // Calendar Date Calculations

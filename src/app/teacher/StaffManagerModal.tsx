@@ -16,8 +16,16 @@ import {
   Search, 
   Lock,
   Sparkles,
-  AlertCircle
+  AlertCircle,
+  SlidersHorizontal
 } from 'lucide-react';
+import TeacherPermissionModal from './TeacherPermissionModal';
+import {
+  ALL_TEACHER_MENU_IDS,
+  resolveTeacherPermissions,
+  type SparseTeacherPermissions,
+  type TeacherMenuPermissionMap,
+} from '@/lib/teacherPermissions';
 
 export interface TeacherAccount {
   id: string;
@@ -59,6 +67,12 @@ export default function StaffManagerModal({
   // 알림 토스트
   const [toastMessage, setToastMessage] = useState<{ text: string; type: 'success' | 'warn' } | null>(null);
 
+  // 메뉴 권한 맵 및 권한 설정 모달 상태
+  const [permissionsByManagerId, setPermissionsByManagerId] = useState<
+    Record<string, SparseTeacherPermissions>
+  >({});
+  const [permTargetTeacher, setPermTargetTeacher] = useState<TeacherAccount | null>(null);
+
   const showToast = (text: string, type: 'success' | 'warn' = 'success') => {
     setToastMessage({ text, type });
     setTimeout(() => {
@@ -66,14 +80,23 @@ export default function StaffManagerModal({
     }, 2800);
   };
 
-  // 1. 목록 로드
+  // 1. 목록 및 권한 로드
   const fetchTeachers = async () => {
     try {
       setLoading(true);
-      const res = await fetch('/api/teachers');
-      const data = await res.json();
+      const [teachersRes, permRes] = await Promise.all([
+        fetch('/api/teachers'),
+        fetch('/api/teachers/permissions'),
+      ]);
+      const data = await teachersRes.json();
       if (data.teachers && Array.isArray(data.teachers)) {
         setTeachers(data.teachers);
+      }
+      if (permRes.ok) {
+        const permData = await permRes.json();
+        if (permData.permissionsByManagerId && typeof permData.permissionsByManagerId === 'object') {
+          setPermissionsByManagerId(permData.permissionsByManagerId);
+        }
       }
     } catch (e) {
       console.error('Failed to load teachers:', e);
@@ -244,7 +267,7 @@ export default function StaffManagerModal({
       )}
 
       {/* 메인 모달 창 */}
-      <div className="bg-white w-full max-w-4xl rounded-3xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[90vh]">
+      <div className="bg-white w-full max-w-5xl rounded-3xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[90vh]">
         
         {/* 상단 헤더 */}
         <div className="px-7 py-5 bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white flex items-center justify-between shrink-0">
@@ -326,6 +349,7 @@ export default function StaffManagerModal({
                     <th className="py-3 px-4">계정 ID (한글/영문)</th>
                     <th className="py-3 px-4">비밀번호</th>
                     <th className="py-3 px-4">권한 등급</th>
+                    <th className="py-3 px-4">메뉴 권한</th>
                     <th className="py-3 px-4 text-center">관리 액션</th>
                   </tr>
                 </thead>
@@ -407,6 +431,42 @@ export default function StaffManagerModal({
                               일반 선생님
                             </span>
                           )}
+                        </td>
+
+                        {/* 메뉴 권한 */}
+                        <td className="py-3.5 px-4">
+                          {isSuper ? (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-amber-50 text-amber-700 border border-amber-200 text-[11px] font-bold">
+                              <ShieldCheck size={12} />
+                              전체 권한 고정
+                            </span>
+                          ) : (() => {
+                            const resolved = resolveTeacherPermissions(
+                              permissionsByManagerId[teacher.id],
+                              false
+                            );
+                            const counts = ALL_TEACHER_MENU_IDS.reduce(
+                              (acc, id) => {
+                                acc[resolved[id]] += 1;
+                                return acc;
+                              },
+                              { none: 0, read: 0, write: 0 }
+                            );
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => setPermTargetTeacher(teacher)}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-50 hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 border border-slate-200 hover:border-indigo-300 text-[11px] font-bold transition-all cursor-pointer"
+                                title="메뉴별 접근/편집 권한 설정"
+                              >
+                                <SlidersHorizontal size={12} className="text-indigo-600" />
+                                <span>메뉴 권한</span>
+                                <span className="text-[10px] text-slate-400 font-semibold">
+                                  ({counts.write > 0 ? `쓰기${counts.write}` : ''}{counts.write > 0 && counts.none > 0 ? '·' : ''}{counts.none > 0 ? `차단${counts.none}` : ''}{counts.write === 0 && counts.none === 0 ? '기본 읽기' : ''})
+                                </span>
+                              </button>
+                            );
+                          })()}
                         </td>
 
                         {/* 관리 액션 */}
@@ -607,6 +667,31 @@ export default function StaffManagerModal({
           </div>
         </div>
       )}
+
+      {/* 🔐 선생님별 메뉴 권한 설정 아코디언 모달 */}
+      <TeacherPermissionModal
+        isOpen={!!permTargetTeacher}
+        onClose={() => setPermTargetTeacher(null)}
+        teacher={permTargetTeacher}
+        initialSparsePermissions={
+          permTargetTeacher ? permissionsByManagerId[permTargetTeacher.id] : undefined
+        }
+        onSaved={(managerId, savedSparse) => {
+          setPermissionsByManagerId((prev) => {
+            const next = { ...prev };
+            if (Object.keys(savedSparse).length === 0) {
+              delete next[managerId];
+            } else {
+              next[managerId] = savedSparse;
+            }
+            return next;
+          });
+          showToast(
+            `🔐 '${permTargetTeacher?.name || '선생님'}' 메뉴 권한이 저장되었습니다!`,
+            'success'
+          );
+        }}
+      />
     </div>
   );
 }

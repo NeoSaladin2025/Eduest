@@ -52,6 +52,7 @@ interface NotificationHubModalProps {
   pendingGradingCount: number;
   onGradedChange?: (remainingCount: number) => void;
   adminName?: string;
+  canEdit?: boolean;
 }
 
 type NotificationTab = 'all' | 'grading' | 'questions' | 'feedback' | 'security';
@@ -61,7 +62,8 @@ export default function NotificationHubModal({
   onClose,
   pendingGradingCount,
   onGradedChange,
-  adminName = '선생님'
+  adminName = '선생님',
+  canEdit = true
 }: NotificationHubModalProps) {
   const [activeTab, setActiveTab] = useState<NotificationTab>('grading');
   const [isFocusMode, setIsFocusMode] = useState(false); // 수업 집중 모드 (방해 금지)
@@ -130,6 +132,10 @@ export default function NotificationHubModal({
 
   // 채점 승인/오답 처리
   const handleGrade = async (isCorrect: boolean) => {
+    if (!canEdit) {
+      alert('읽기 전용 모드에서는 서술형 채점을 반영할 수 없습니다.');
+      return;
+    }
     if (!currentGradingItem) return;
 
     try {
@@ -626,32 +632,32 @@ export default function NotificationHubModal({
                           <div className="grid grid-cols-2 gap-3">
                             <button
                               type="button"
-                              disabled={isSubmittingGrade}
+                              disabled={!canEdit || isSubmittingGrade}
                               onClick={() => handleGrade(true)}
-                              className="py-3.5 px-4 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-xl text-xs md:text-sm font-black flex items-center justify-center gap-2 shadow-lg shadow-emerald-200 hover:shadow-none transition-all cursor-pointer"
+                              className="py-3.5 px-4 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-45 disabled:cursor-not-allowed text-white rounded-xl text-xs md:text-sm font-black flex items-center justify-center gap-2 shadow-lg shadow-emerald-200 hover:shadow-none transition-all cursor-pointer"
                             >
                               {isSubmittingGrade ? (
                                 <Loader2 size={16} className="animate-spin" />
                               ) : (
                                 <>
                                   <CheckCircle2 size={18} />
-                                  <span>⭕ 정답 인정 ({currentGradingItem.points}점 부여)</span>
+                                  <span>{canEdit ? `⭕ 정답 인정 (${currentGradingItem.points}점 부여)` : '🔒 정답 인정 (읽기 전용)'}</span>
                                 </>
                               )}
                             </button>
 
                             <button
                               type="button"
-                              disabled={isSubmittingGrade}
+                              disabled={!canEdit || isSubmittingGrade}
                               onClick={() => handleGrade(false)}
-                              className="py-3.5 px-4 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white rounded-xl text-xs md:text-sm font-black flex items-center justify-center gap-2 shadow-lg shadow-rose-200 hover:shadow-none transition-all cursor-pointer"
+                              className="py-3.5 px-4 bg-rose-600 hover:bg-rose-700 disabled:opacity-45 disabled:cursor-not-allowed text-white rounded-xl text-xs md:text-sm font-black flex items-center justify-center gap-2 shadow-lg shadow-rose-200 hover:shadow-none transition-all cursor-pointer"
                             >
                               {isSubmittingGrade ? (
                                 <Loader2 size={16} className="animate-spin" />
                               ) : (
                                 <>
                                   <XCircle size={18} />
-                                  <span>❌ 오답 처리 (0점)</span>
+                                  <span>{canEdit ? '❌ 오답 처리 (0점)' : '🔒 오답 처리 (읽기 전용)'}</span>
                                 </>
                               )}
                             </button>

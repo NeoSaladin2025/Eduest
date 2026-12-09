@@ -1,6 +1,7 @@
 import { createClient } from "@supabase/supabase-js";
 import { NextRequest, NextResponse } from "next/server";
 import { Textbook, MajorUnit, MinorUnit, TextbookItem } from "@/lib/textbookTypes";
+import { requireMenuPermission } from "@/lib/teacherPermissionServer";
 
 const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -91,6 +92,9 @@ async function saveTextbookItems(items: TextbookItem[]) {
 // GET: 교재 목록 및 아이템 조회 (학년 필터 지원)
 export async function GET(req: NextRequest) {
   try {
+    const auth = await requireMenuPermission("textbookdatamgr", "read");
+    if (!auth.ok) return auth.response;
+
     const { searchParams } = new URL(req.url);
     const grade = searchParams.get("grade"); // 'ALL' or '중2', etc.
 
@@ -139,6 +143,9 @@ export async function GET(req: NextRequest) {
 // POST: 교재, 대단원, 소단원 CRUD 및 문항 조작
 export async function POST(req: NextRequest) {
   try {
+    const auth = await requireMenuPermission("textbookdatamgr", "write");
+    if (!auth.ok) return auth.response;
+
     const body = await req.json();
     const { action } = body;
 
@@ -572,6 +579,9 @@ export async function POST(req: NextRequest) {
 // PUT: 원천 라이브러리에서 선택된 문항들을 특정 소단원에 일괄 담기
 export async function PUT(req: NextRequest) {
   try {
+    const auth = await requireMenuPermission("textbookdatamgr", "write");
+    if (!auth.ok) return auth.response;
+
     const body = await req.json();
     const { textbookId, majorUnitId, minorUnitId, items: rawItems } = body;
 

@@ -1,5 +1,6 @@
 import { createClient } from '@supabase/supabase-js';
 import { NextResponse } from 'next/server';
+import { requireMenuPermission } from '@/lib/teacherPermissionServer';
 
 const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -51,6 +52,9 @@ export async function GET() {
 // POST: 일정 전체 목록 저장 / 동기화
 export async function POST(req: Request) {
   try {
+    const auth = await requireMenuPermission('schedule', 'write');
+    if (!auth.ok) return auth.response;
+
     const body = await req.json();
     const schedules: ScheduleItem[] = body.schedules || [];
 

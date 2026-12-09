@@ -1,5 +1,6 @@
 import { createClient } from "@supabase/supabase-js";
 import { NextRequest, NextResponse } from "next/server";
+import { requireAnyMenuPermission, requireMenuPermission } from "@/lib/teacherPermissionServer";
 
 const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -112,6 +113,12 @@ async function saveItems(items: TestBankItem[]) {
 // GET: 카테고리 및 등록된 시험자료 목록 조회
 export async function GET(req: NextRequest) {
   try {
+    const auth = await requireAnyMenuPermission([
+      { menuId: "testdatamgr", required: "read" },
+      { menuId: "exammgr", required: "read" },
+    ]);
+    if (!auth.ok) return auth.response;
+
     const { searchParams } = new URL(req.url);
     const grade = searchParams.get("grade"); // 'ALL' or '중3', etc.
 
@@ -143,6 +150,9 @@ export async function GET(req: NextRequest) {
 // POST: 카테고리 생성 / 수정 / 삭제
 export async function POST(req: NextRequest) {
   try {
+    const auth = await requireMenuPermission("testdatamgr", "write");
+    if (!auth.ok) return auth.response;
+
     const body = await req.json();
     const { action } = body;
 
@@ -342,6 +352,9 @@ export async function POST(req: NextRequest) {
 // PUT: 원천 DB에서 선택한 문제들을 카테고리에 일괄 등록 (담기)
 export async function PUT(req: NextRequest) {
   try {
+    const auth = await requireMenuPermission("testdatamgr", "write");
+    if (!auth.ok) return auth.response;
+
     const body = await req.json();
     const { categoryId, items: newItems } = body;
 
@@ -403,6 +416,9 @@ export async function PUT(req: NextRequest) {
 // DELETE: 등록된 시험자료 문항 삭제
 export async function DELETE(req: NextRequest) {
   try {
+    const auth = await requireMenuPermission("testdatamgr", "write");
+    if (!auth.ok) return auth.response;
+
     const { searchParams } = new URL(req.url);
     const itemId = searchParams.get("itemId");
 

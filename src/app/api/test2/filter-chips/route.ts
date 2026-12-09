@@ -1,6 +1,7 @@
 import { createClient } from "@supabase/supabase-js";
 import { NextRequest, NextResponse } from "next/server";
 import { getAllExamPapersDb, upsertExamPapersDb } from "@/lib/test2DbStore";
+import { requireAnyMenuPermission, requireMenuPermission } from "@/lib/teacherPermissionServer";
 
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
@@ -183,6 +184,12 @@ async function getFilterChips(): Promise<ExamFilterChip[]> {
 // GET: 필터칩 목록 및 즐겨찾기 프리셋 조회
 export async function GET() {
   try {
+    const auth = await requireAnyMenuPermission([
+      { menuId: "exammgr", required: "read" },
+      { menuId: "students", required: "read" },
+    ]);
+    if (!auth.ok) return auth.response;
+
     const { chips, presets } = await getFilterChipsData();
     return NextResponse.json(
       { success: true, chips, presets },
@@ -199,6 +206,9 @@ export async function GET() {
 // POST: 새 필터칩 생성 또는 즐겨찾기 조합(프리셋) 생성
 export async function POST(req: NextRequest) {
   try {
+    const auth = await requireMenuPermission("exammgr", "write");
+    if (!auth.ok) return auth.response;
+
     const body = await req.json();
 
     // 🌟 1) 즐겨찾기 조합(프리셋) 저장인 경우
@@ -287,6 +297,9 @@ export async function POST(req: NextRequest) {
 // PUT: 필터칩/프리셋 수정 또는 순서 일괄 갱신
 export async function PUT(req: NextRequest) {
   try {
+    const auth = await requireMenuPermission("exammgr", "write");
+    if (!auth.ok) return auth.response;
+
     const body = await req.json();
 
     // 🌟 1) 즐겨찾기 프리셋 수정인 경우
@@ -399,6 +412,9 @@ export async function PUT(req: NextRequest) {
 // DELETE: 필터칩 삭제 또는 즐겨찾기 프리셋 삭제
 export async function DELETE(req: NextRequest) {
   try {
+    const auth = await requireMenuPermission("exammgr", "write");
+    if (!auth.ok) return auth.response;
+
     const { searchParams } = new URL(req.url);
     const presetId = searchParams.get("preset_id");
 
