@@ -6438,19 +6438,21 @@ export default function ExamManagerMain({ onNavigate }: { onNavigate?: (menu: st
                                   <CheckSquare size={12} />
                                   <span>선생 채점</span>
                                 </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    if (st && resultsModalExam) {
-                                      setLiveMonitoringStudent({ student: st, progress: tempProg });
-                                    }
-                                  }}
-                                  className="px-2.5 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg text-[11px] font-bold transition-colors flex items-center gap-1 cursor-pointer"
-                                  title="현재 이 학생의 실시간 풀이 답안, O/X 가채점 현황 및 선생님 수동 입력"
-                                >
-                                  <Eye size={12} />
-                                  <span>현재상황 확인</span>
-                                </button>
+                                {!sub && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (st && resultsModalExam) {
+                                        setLiveMonitoringStudent({ student: st, progress: tempProg });
+                                      }
+                                    }}
+                                    className="px-2.5 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg text-[11px] font-bold transition-colors flex items-center gap-1 cursor-pointer"
+                                    title="현재 이 학생의 실시간 풀이 답안, O/X 가채점 현황 및 선생님 수동 입력"
+                                  >
+                                    <Eye size={12} />
+                                    <span>현재상황 확인</span>
+                                  </button>
+                                )}
                                 {sub && (
                                   <>
                                     <button

@@ -50,6 +50,7 @@ export default function LiveExamMonitoringModal({
 }: LiveExamMonitoringModalProps) {
   const [loading, setLoading] = useState(false);
   const [progressData, setProgressData] = useState<StudentTempProgress | null>(initialProgress || null);
+  const [submittedData, setSubmittedData] = useState<any | null>(null);
   
   // 선생님이 화면에서 직접 편집 중인 답안 상태
   const [editableAnswers, setEditableAnswers] = useState<Record<string, string>>({});
@@ -57,10 +58,12 @@ export default function LiveExamMonitoringModal({
   const [isSubmittingFinal, setIsSubmittingFinal] = useState(false);
   const [feedbackMsg, setFeedbackMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  // 모달 열릴 때 최신 임시 데이터 로드
+  // 모달 열릴 때 최신 임시 데이터 로드 (제출 완료로 임시 데이터가 삭제된 경우 최종 제출 내역 폴백 조회)
   useEffect(() => {
     if (isOpen && exam && student) {
       loadLatestProgress();
+    } else if (!isOpen) {
+      setSubmittedData(null);
     }
   }, [isOpen, exam?.id, student?.id]);
 
@@ -68,8 +71,11 @@ export default function LiveExamMonitoringModal({
     if (!exam || !student) return;
     setLoading(true);
     setFeedbackMsg(null);
+    setSubmittedData(null);
     try {
-      const res = await fetch(`/api/test2/temp-progress?examId=${exam.id}&studentId=${student.id}`);
+      const res = await fetch(`/api/test2/temp-progress?examId=${exam.id}&studentId=${student.id}`, {
+        cache: 'no-store',
+      });
       const data = await res.json();
       if (data.success && data.progress) {
         setProgressData(data.progress);
@@ -86,7 +92,44 @@ export default function LiveExamMonitoringModal({
         setEditableAnswers(flattened);
       } else {
         setProgressData(null);
-        setEditableAnswers({});
+        // 이미 최종 제출이 완료되어 temp-progress가 삭제/미존재하는지 확인
+        let foundSub: any = null;
+        try {
+          const subRes = await fetch(
+            `/api/test2/student-exams?mode=submissions&studentId=${encodeURIComponent(student.id)}`,
+            { cache: 'no-store' }
+          );
+          const subJson = await subRes.json();
+          if (subJson?.success && Array.isArray(subJson.submissions)) {
+            foundSub = subJson.submissions.find((s: any) => s.exam_id === exam.id) || null;
+          }
+        } catch {
+          // 폴백 조회 실패 시 빈 상태로 유지
+        }
+
+        if (foundSub) {
+          setSubmittedData(foundSub);
+          const subAnswers: Record<string, string> = {};
+          const rawSubAnswers = foundSub.answers || {};
+          Object.entries(rawSubAnswers).forEach(([qId, val]: [string, any]) => {
+            if (val && typeof val === 'object') {
+              if (val.user_answer !== undefined && val.user_answer !== null && String(val.user_answer).trim() !== '') {
+                subAnswers[qId] = String(val.user_answer);
+              } else if (val.is_correct === true) {
+                subAnswers[qId] = '정답 (지필 채점)';
+              } else if (val.is_correct === false) {
+                subAnswers[qId] = '(오답 채점)';
+              } else {
+                subAnswers[qId] = '';
+              }
+            } else {
+              subAnswers[qId] = String(val ?? '');
+            }
+          });
+          setEditableAnswers(subAnswers);
+        } else {
+          setEditableAnswers({});
+        }
       }
     } catch (e) {
       console.error('Failed to load temp progress:', e);
@@ -95,7 +138,7 @@ export default function LiveExamMonitoringModal({
     }
   };
 
-  // 문항별 실시간 가채점 계산
+  // 문항별 실시간 가채점 계산 (제출 완료된 시험은 공식 채점 결과 우선 반영)
   const gradingAnalysis = useMemo(() => {
     if (!exam || !Array.isArray(exam.questions)) {
       return { totalQuestions: 0, answeredCount: 0, correctCount: 0, wrongCount: 0, estimatedScore: 0, items: [] };
@@ -110,6 +153,39 @@ export default function LiveExamMonitoringModal({
     const items = exam.questions.map((q, idx) => {
       const qPoint10 = Math.round((Number(q.points) || 0) * 10);
       totalExamPoints10 += qPoint10;
+
+      if (submittedData) {
+        const subAnsObj = submittedData.answers?.[q.id];
+        const rawUserAns =
+          editableAnswers[q.id] ??
+          (subAnsObj && typeof subAnsObj === 'object' ? subAnsObj.user_answer : subAnsObj) ??
+          '';
+        const hasSubRecord = Boolean(subAnsObj);
+        const hasAnswer = hasSubRecord || (rawUserAns !== '' && rawUserAns !== undefined && rawUserAns !== null);
+        if (hasAnswer) answeredCount++;
+
+        let isCorrect: boolean | null = null;
+        if (subAnsObj && typeof subAnsObj === 'object' && typeof subAnsObj.is_correct === 'boolean') {
+          isCorrect = subAnsObj.is_correct;
+          if (isCorrect) {
+            earnedPoints10 += qPoint10;
+            correctCount++;
+          } else {
+            wrongCount++;
+          }
+        } else if (!hasAnswer) {
+          isCorrect = null;
+        }
+
+        return {
+          question: q,
+          index: idx + 1,
+          userAnswer: String(rawUserAns ?? ''),
+          correctAnswer: q.answer,
+          points: q.points || 0,
+          isCorrect,
+        };
+      }
 
       const userAns = editableAnswers[q.id] !== undefined ? editableAnswers[q.id] : (progressData?.answers?.[q.id] || '');
       const hasAnswer = userAns !== '' && userAns !== undefined && userAns !== null;
@@ -146,7 +222,9 @@ export default function LiveExamMonitoringModal({
     });
 
     const totalQuestions = exam.questions.length;
-    const estimatedScore = totalExamPoints10 > 0
+    const estimatedScore = submittedData && typeof submittedData.score === 'number'
+      ? submittedData.score
+      : totalExamPoints10 > 0
       ? Math.min(100, Math.round(earnedPoints10 / 10))
       : totalQuestions > 0 ? Math.round((correctCount / totalQuestions) * 100) : 0;
 
@@ -158,7 +236,7 @@ export default function LiveExamMonitoringModal({
       estimatedScore,
       items,
     };
-  }, [exam, editableAnswers, progressData]);
+  }, [exam, editableAnswers, progressData, submittedData]);
 
   // 선생님 수동 답안 입력 변경 핸들러
   const handleAnswerChange = (questionId: string, value: string) => {
@@ -256,14 +334,23 @@ export default function LiveExamMonitoringModal({
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h3 className="text-lg font-black text-slate-900">{student.name} 학생 실시간 풀이 현황</h3>
+                <h3 className="text-lg font-black text-slate-900">
+                  {submittedData ? `${student.name} 학생 제출 완료 현황` : `${student.name} 학생 실시간 풀이 현황`}
+                </h3>
                 <span className="px-2.5 py-0.5 rounded-full bg-indigo-100 text-indigo-700 font-extrabold text-[11px]">
                   {student.grade || exam.grade || '공통'}
                 </span>
-                <span className="px-2.5 py-0.5 rounded-full bg-violet-100 text-violet-700 font-extrabold text-[11px] flex items-center gap-1">
-                  <Clock size={11} />
-                  실시간 모니터링
-                </span>
+                {submittedData ? (
+                  <span className="px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-700 font-extrabold text-[11px] flex items-center gap-1">
+                    <CheckCircle2 size={11} />
+                    제출 완료
+                  </span>
+                ) : (
+                  <span className="px-2.5 py-0.5 rounded-full bg-violet-100 text-violet-700 font-extrabold text-[11px] flex items-center gap-1">
+                    <Clock size={11} />
+                    실시간 모니터링
+                  </span>
+                )}
               </div>
               <p className="text-xs font-semibold text-slate-400 mt-0.5">
                 시험지: <span className="text-slate-600 font-bold">{exam.title}</span>
@@ -320,15 +407,19 @@ export default function LiveExamMonitoringModal({
               </div>
             </div>
 
-            {/* 실시간 가채점 점수 */}
+            {/* 실시간 가채점 점수 / 확정 점수 */}
             <div className="p-4 bg-indigo-50/70 rounded-2xl border border-indigo-100">
-              <span className="text-[10px] font-black uppercase text-indigo-500 tracking-wider">실시간 가채점 점수</span>
+              <span className="text-[10px] font-black uppercase text-indigo-500 tracking-wider">
+                {submittedData ? '최종 확정 점수' : '실시간 가채점 점수'}
+              </span>
               <div className="mt-1 flex items-baseline gap-1.5">
                 <span className="text-2xl font-black text-indigo-700">{gradingAnalysis.estimatedScore}</span>
                 <span className="text-xs font-bold text-indigo-400">/ 100점</span>
               </div>
               <p className="text-[10px] text-indigo-500/80 font-bold mt-1">
-                작성된 {gradingAnalysis.answeredCount}문항 기준 즉시 계산
+                {submittedData
+                  ? `${submittedData.submitted_at ? new Date(submittedData.submitted_at).toLocaleString() : '최종 채점 완료'}`
+                  : `작성된 ${gradingAnalysis.answeredCount}문항 기준 즉시 계산`}
               </p>
             </div>
 
@@ -350,17 +441,28 @@ export default function LiveExamMonitoringModal({
           </div>
 
           {/* 안내 배너 */}
-          <div className="p-3 bg-amber-50 rounded-2xl border border-amber-200/80 text-[11px] font-bold text-amber-800 flex items-center justify-between">
-            <span className="flex items-center gap-1.5">
-              <Edit3 size={14} className="text-amber-600 shrink-0" />
-              <span>
-                학생이 직접 입력한 답안이며, <strong>선생님이 직접 아래 칸을 클릭하여 답안을 수정하거나 수동 입력</strong>할 수 있습니다.
+          {submittedData ? (
+            <div className="p-3 bg-emerald-50 rounded-2xl border border-emerald-200/80 text-[11px] font-bold text-emerald-800 flex items-center justify-between">
+              <span className="flex items-center gap-1.5">
+                <CheckCircle2 size={14} className="text-emerald-600 shrink-0" />
+                <span>
+                  이미 최종 제출(채점)이 완료된 시험지입니다. 상세 채점 수정이나 정오답 변경은 <strong>상세보기</strong> 또는 <strong>선생 채점</strong>에서 진행해 주세요.
+                </span>
               </span>
-            </span>
-            <span className="text-[10px] text-amber-600 shrink-0 font-medium ml-2">
-              (동기화 지연 시 수동 입력 지원)
-            </span>
-          </div>
+            </div>
+          ) : (
+            <div className="p-3 bg-amber-50 rounded-2xl border border-amber-200/80 text-[11px] font-bold text-amber-800 flex items-center justify-between">
+              <span className="flex items-center gap-1.5">
+                <Edit3 size={14} className="text-amber-600 shrink-0" />
+                <span>
+                  학생이 직접 입력한 답안이며, <strong>선생님이 직접 아래 칸을 클릭하여 답안을 수정하거나 수동 입력</strong>할 수 있습니다.
+                </span>
+              </span>
+              <span className="text-[10px] text-amber-600 shrink-0 font-medium ml-2">
+                (동기화 지연 시 수동 입력 지원)
+              </span>
+            </div>
+          )}
 
           {/* 문항별 상세 목록 테이블 */}
           <div className="border border-slate-200 rounded-2xl overflow-hidden shadow-xs">
@@ -391,11 +493,14 @@ export default function LiveExamMonitoringModal({
                     <td className="py-2 px-3">
                       <input
                         type="text"
+                        readOnly={!!submittedData}
                         value={editableAnswers[item.question.id] ?? ''}
                         onChange={(e) => handleAnswerChange(item.question.id, e.target.value)}
-                        placeholder="미작성 (클릭하여 입력 가능)"
+                        placeholder={submittedData ? '미작성' : '미작성 (클릭하여 입력 가능)'}
                         className={`w-full max-w-[280px] px-2.5 py-1 text-xs font-bold rounded-lg border transition-colors focus:outline-hidden ${
-                          editableAnswers[item.question.id]
+                          submittedData
+                            ? 'bg-slate-50 border-slate-200 text-slate-700 cursor-default'
+                            : editableAnswers[item.question.id]
                             ? 'bg-white border-indigo-300 text-slate-900 focus:border-indigo-500'
                             : 'bg-slate-50 border-slate-200 text-slate-400 focus:bg-white focus:border-indigo-400'
                         }`}
@@ -434,29 +539,31 @@ export default function LiveExamMonitoringModal({
             닫기
           </button>
 
-          <div className="flex items-center gap-2.5">
-            {/* 1. 수동 답안 임시 저장 버튼 */}
-            <button
-              type="button"
-              disabled={isSaving || isSubmittingFinal}
-              onClick={handleSaveManualAnswers}
-              className="px-4 py-2.5 bg-white border border-indigo-200 hover:bg-indigo-50 text-indigo-700 font-black text-xs rounded-xl shadow-xs transition-all active:scale-95 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-            >
-              {isSaving ? <RefreshCw size={14} className="animate-spin" /> : <Save size={14} />}
-              <span>선생님 수동 답안 저장</span>
-            </button>
+          {!submittedData && (
+            <div className="flex items-center gap-2.5">
+              {/* 1. 수동 답안 임시 저장 버튼 */}
+              <button
+                type="button"
+                disabled={isSaving || isSubmittingFinal}
+                onClick={handleSaveManualAnswers}
+                className="px-4 py-2.5 bg-white border border-indigo-200 hover:bg-indigo-50 text-indigo-700 font-black text-xs rounded-xl shadow-xs transition-all active:scale-95 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                {isSaving ? <RefreshCw size={14} className="animate-spin" /> : <Save size={14} />}
+                <span>선생님 수동 답안 저장</span>
+              </button>
 
-            {/* 2. 최종 제출 및 공식 채점 처리 버튼 */}
-            <button
-              type="button"
-              disabled={isSaving || isSubmittingFinal}
-              onClick={handleSubmitFinal}
-              className="px-5 py-2.5 bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-700 hover:to-indigo-700 text-white font-black text-xs rounded-xl shadow-md shadow-indigo-200 transition-all active:scale-95 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-            >
-              {isSubmittingFinal ? <RefreshCw size={14} className="animate-spin" /> : <Send size={14} />}
-              <span>이 답안으로 즉시 최종 제출</span>
-            </button>
-          </div>
+              {/* 2. 최종 제출 및 공식 채점 처리 버튼 */}
+              <button
+                type="button"
+                disabled={isSaving || isSubmittingFinal}
+                onClick={handleSubmitFinal}
+                className="px-5 py-2.5 bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-700 hover:to-indigo-700 text-white font-black text-xs rounded-xl shadow-md shadow-indigo-200 transition-all active:scale-95 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                {isSubmittingFinal ? <RefreshCw size={14} className="animate-spin" /> : <Send size={14} />}
+                <span>이 답안으로 즉시 최종 제출</span>
+              </button>
+            </div>
+          )}
         </div>
 
       </div>

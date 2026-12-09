@@ -425,9 +425,13 @@ export default function TreasureDetailModal({
     return { roundChain: list, installmentInfo: detectedInstallment };
   }, [allExams, allSubmissions, initialExam, initialSubmission, student.id, localSubmissions]);
 
-  // 현재 활성화된 탭 (특정 회차 keyId, 'matrix' 전체 비교 뷰, 또는 'selection' 문항별 성적 & 다음 보물회수 선별)
+  // 현재 활성화된 탭: 사용자가 '상세보기'를 누른 시험지(initialExam)를 우선 선택 (할부 시험지면 해당 시험지의 최신 바퀴)
   const [activeTab, setActiveTab] = useState<string>(() => {
-    return roundChain[roundChain.length - 1]?.keyId || initialExam.id;
+    const matchingItems = roundChain.filter((c) => c.exam.id === initialExam.id);
+    if (matchingItems.length > 0) {
+      return matchingItems[matchingItems.length - 1].keyId;
+    }
+    return roundChain[0]?.keyId || initialExam.id;
   });
 
   // 창 크기 모드 ('default' | 'wide' 여백 확대 | 'fullscreen' 풀스크린)
@@ -457,6 +461,11 @@ export default function TreasureDetailModal({
       roundChain[roundChain.length - 1]
     );
   }, [roundChain, activeTab]);
+
+  // 현재 탭이 '원본 시험' 단독 뷰인지 여부 (원본 시험에서 상세보기를 연 경우 뜬금없는 보물회수 KPI 대신 원본 시험 정보 우선 표시)
+  const isViewingOriginalTab = Boolean(
+    selectedChainItem?.isOriginal && activeTab !== 'matrix' && activeTab !== 'selection'
+  );
 
   // 로컬 채점 수정 중인 문항 ID
   const [overridingQuestionId, setOverridingQuestionId] = useState<string | null>(null);
@@ -810,9 +819,15 @@ export default function TreasureDetailModal({
                 <span className="font-black text-slate-100 text-lg">
                   {student.name} 학생
                 </span>
-                <span className="text-amber-400 font-black text-xs flex items-center gap-1 bg-amber-400/10 px-2 py-0.5 rounded-full border border-amber-400/20">
+                <span
+                  className={`font-black text-xs flex items-center gap-1 px-2 py-0.5 rounded-full border ${
+                    isViewingOriginalTab
+                      ? 'text-emerald-300 bg-emerald-400/10 border-emerald-400/20'
+                      : 'text-amber-400 bg-amber-400/10 border-amber-400/20'
+                  }`}
+                >
                   <Award size={13} />
-                  보물회수 정복 리포트
+                  {isViewingOriginalTab ? '원본 시험 상세 리포트' : '보물회수 정복 리포트'}
                 </span>
               </div>
               <h2 className="text-sm font-semibold text-slate-300 mt-0.5 line-clamp-1" title={cleanBaseTitle}>
@@ -889,6 +904,93 @@ export default function TreasureDetailModal({
         </div>
 
         {/* ======================= 2. 종합 KPI 요약 배너 ======================= */}
+        {isViewingOriginalTab && selectedChainItem ? (
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 p-4 bg-slate-50 border-b border-slate-200 shrink-0">
+            {/* 원본 시험 응시 상태 */}
+            <div className="bg-white p-3 rounded-2xl border border-slate-200/80 shadow-2xs">
+              <span className="text-[11px] font-bold text-slate-400 block flex items-center gap-1">
+                <Layers size={12} className="text-indigo-500" />
+                응시 시험 구분
+              </span>
+              <div className="flex items-baseline gap-1.5 mt-1">
+                <span className="text-xl font-black text-slate-800">원본 시험</span>
+                <span className="text-xs font-bold text-slate-400">
+                  ({selectedChainItem.totalQuestions}문항)
+                </span>
+              </div>
+              <span className="text-[10px] text-indigo-600 font-semibold block mt-0.5 line-clamp-1">
+                {roundChain.length > 1
+                  ? `연결된 보물회수 ${roundChain.filter((c) => !c.isOriginal).length}회차 포함 (상단 탭 전환 가능)`
+                  : '단일 원본 시험지 응시 결과'}
+              </span>
+            </div>
+
+            {/* 원본 시험 점수 */}
+            <div className="bg-white p-3 rounded-2xl border border-slate-200/80 shadow-2xs">
+              <span className="text-[11px] font-bold text-slate-400 block flex items-center gap-1">
+                <TrendingUp size={12} className="text-emerald-500" />
+                시험 점수
+              </span>
+              <div className="flex items-baseline gap-1.5 mt-1">
+                <span className="text-xl font-black text-violet-600">
+                  {selectedChainItem.score !== null ? `${selectedChainItem.score}점` : '미응시'}
+                </span>
+              </div>
+              <span className="text-[10px] text-slate-500 font-medium block mt-0.5">
+                {selectedChainItem.submission
+                  ? `${selectedChainItem.correctCount} / ${selectedChainItem.totalQuestions}문항 정답`
+                  : '아직 제출 기록이 없습니다'}
+              </span>
+            </div>
+
+            {/* 소요 시간 */}
+            <div className="bg-white p-3 rounded-2xl border border-slate-200/80 shadow-2xs">
+              <span className="text-[11px] font-bold text-slate-400 block flex items-center gap-1">
+                <Clock size={12} className="text-amber-500" />
+                풀이 소요 시간
+              </span>
+              <div className="flex items-baseline gap-1.5 mt-1">
+                <span className="text-xl font-black text-slate-800">
+                  {selectedChainItem.totalSpentSec > 0
+                    ? formatDuration(selectedChainItem.totalSpentSec)
+                    : '지필 채점'}
+                </span>
+              </div>
+              <span className="text-[10px] text-slate-500 font-semibold block mt-0.5 line-clamp-1">
+                {selectedChainItem.durationMin > 0
+                  ? `설정 제한 시간 ${selectedChainItem.durationMin}분`
+                  : '제한 시간 자율'}
+                {selectedChainItem.totalSpentSec <= 0 ? ' · 시간 미측정' : ''}
+              </span>
+            </div>
+
+            {/* 원본 정답률 */}
+            <div className="bg-white p-3 rounded-2xl border border-slate-200/80 shadow-2xs">
+              <span className="text-[11px] font-bold text-slate-400 block flex items-center gap-1">
+                <CheckCircle2 size={12} className="text-emerald-500" />
+                문항 정답률
+              </span>
+              <div className="flex items-baseline gap-1.5 mt-1">
+                <span className="text-xl font-black text-emerald-600">
+                  {kpiStats.recoveryRate}%
+                </span>
+                <span className="text-xs font-bold text-slate-500">
+                  ({kpiStats.rateTargetCorrect}/{kpiStats.rateTargetTotal})
+                </span>
+                {kpiStats.isPerfect && (
+                  <span className="text-[10px] bg-emerald-100 text-emerald-800 font-black px-1.5 py-0.5 rounded-full">
+                    ALL CLEAR 💎
+                  </span>
+                )}
+              </div>
+              <span className="text-[10px] text-slate-500 font-medium block mt-0.5 line-clamp-1">
+                {kpiStats.recoveryRate === 100
+                  ? '모든 문항 정답!'
+                  : `오답 ${Math.max(0, kpiStats.rateTargetTotal - kpiStats.rateTargetCorrect)}문항 (보물회수 가능)`}
+              </span>
+            </div>
+          </div>
+        ) : (
         <div className="grid grid-cols-2 md:grid-cols-4 gap-3 p-4 bg-slate-50 border-b border-slate-200 shrink-0">
           {/* 회차 / 할부 진행 현황 */}
           <div className="bg-white p-3 rounded-2xl border border-slate-200/80 shadow-2xs">
@@ -1017,9 +1119,10 @@ export default function TreasureDetailModal({
             </span>
           </div>
         </div>
+        )}
 
         {/* ======================= 2-1. 할부·누적 세트별 진행 미니 로드맵 ======================= */}
-        {installmentInfo && (
+        {installmentInfo && !isViewingOriginalTab && (
           <div className="px-6 py-2.5 bg-indigo-50/50 border-b border-indigo-100 shrink-0">
             <div className="flex items-center justify-between gap-2 mb-1.5">
               <span className="text-[11px] font-black text-indigo-900 flex items-center gap-1.5">
@@ -1573,6 +1676,10 @@ export default function TreasureDetailModal({
                       <>
                         문항당 평균 소요: <strong className="text-slate-700 font-black">{currentQuestionsWithStats.avgSec}초</strong>
                       </>
+                    ) : selectedChainItem.totalSpentSec > 0 ? (
+                      <span className="text-slate-500 font-bold">
+                        문항당 평균 약 {Math.round(selectedChainItem.totalSpentSec / Math.max(1, currentQuestionsWithStats.items.length))}초 (총 {formatDuration(selectedChainItem.totalSpentSec)})
+                      </span>
                     ) : (
                       <span className="text-slate-400 font-bold">지필 시험지로 문항별 시간 기록이 없습니다</span>
                     )}
@@ -1590,6 +1697,8 @@ export default function TreasureDetailModal({
                       <span className="text-[11px] text-slate-400 font-medium">
                         {currentQuestionsWithStats.totalSec > 0
                           ? `점선: 평균 ${currentQuestionsWithStats.avgSec}초`
+                          : selectedChainItem.totalSpentSec > 0
+                          ? '총 소요 시간 안내'
                           : '지필 평가 안내'}
                       </span>
                     </div>
@@ -1598,6 +1707,8 @@ export default function TreasureDetailModal({
                         <>
                           평균 대비 1.5배 이상 걸린 문항은 <span className="text-amber-600 font-bold">시간 지체(취약)</span>로 표시됩니다
                         </>
+                      ) : selectedChainItem.totalSpentSec > 0 ? (
+                        `총 풀이 시간(${formatDuration(selectedChainItem.totalSpentSec)})은 기록되었으나, 개별 문항별 세부 시간은 기록되지 않았습니다`
                       ) : (
                         '선생님 수동 채점 회차는 지필 평가로 진행되어 실시간 소요 시간이 측정되지 않습니다'
                       )}
@@ -1671,9 +1782,15 @@ export default function TreasureDetailModal({
                         <div className="w-8 h-8 rounded-full bg-slate-100 flex items-center justify-center text-slate-400 mb-1.5">
                           <Clock size={16} />
                         </div>
-                        <p className="text-xs font-black text-slate-700">지필 평가 응시 회차 (시간 미측정)</p>
+                        <p className="text-xs font-black text-slate-700">
+                          {selectedChainItem.totalSpentSec > 0
+                            ? `문항별 세부 시간 미기록 (총 ${formatDuration(selectedChainItem.totalSpentSec)} 소요)`
+                            : '지필 평가 응시 회차 (시간 미측정)'}
+                        </p>
                         <p className="text-[11px] text-slate-400 mt-0.5 max-w-sm">
-                          선생님께서 직접 채점하신 지필 평가 시험지는 문항별 실시간 소요 시간이 기록되지 않습니다.
+                          {selectedChainItem.totalSpentSec > 0
+                            ? '빠른 제출 또는 1초 미만 풀이 등으로 문항별 세부 시간이 기록되지 않았습니다.'
+                            : '선생님께서 직접 채점하신 지필 평가 시험지는 문항별 실시간 소요 시간이 기록되지 않습니다.'}
                         </p>
                       </div>
                     )}
