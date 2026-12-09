@@ -8,8 +8,25 @@ function getServerSupabase(): SupabaseClient {
   return createClient(url, key);
 }
 
+export const RESET_ARCHIVE_SUFFIX = '__reset_history';
+export const RESET_ARCHIVE_SUBMITTED_BY = '__reset_archive__';
+
+export function isResetArchiveSubmission(row: { exam_id?: string; submitted_by?: string | null; is_reset_archive?: boolean } | null | undefined): boolean {
+  if (!row) return false;
+  if (row.is_reset_archive) return true;
+  if (row.submitted_by === RESET_ARCHIVE_SUBMITTED_BY) return true;
+  if (typeof row.exam_id === 'string' && row.exam_id.endsWith(RESET_ARCHIVE_SUFFIX)) return true;
+  return false;
+}
+
+export function stripResetArchiveSuffix(examId: string): string {
+  return examId.endsWith(RESET_ARCHIVE_SUFFIX)
+    ? examId.slice(0, -RESET_ARCHIVE_SUFFIX.length)
+    : examId;
+}
+
 function hasAnyPendingAnswer(sub: Partial<StudentSubmission> | null | undefined): boolean {
-  if (!sub) return false;
+  if (!sub || isResetArchiveSubmission(sub as any)) return false;
   if (sub.has_pending_review) return true;
   if (!sub.answers || typeof sub.answers !== 'object') return false;
   return Object.values(sub.answers).some(
@@ -183,7 +200,9 @@ export async function getAllSubmissionsDb(): Promise<StudentSubmission[]> {
     if (error) throw new Error(`제출 기록 조회 실패: ${error.message}`);
     if (!data?.length) break;
     for (const row of data) {
-      if (row?.payload) list.push(row.payload as StudentSubmission);
+      if (row?.payload && !isResetArchiveSubmission(row.payload)) {
+        list.push(row.payload as StudentSubmission);
+      }
     }
     if (data.length < pageSize) break;
   }
@@ -203,7 +222,34 @@ export async function getAllSubmissionSummariesDb(): Promise<StudentSubmission[]
     if (error) throw new Error(`제출 요약 목록 조회 실패: ${error.message}`);
     if (!data?.length) break;
     for (const row of data) {
-      list.push(row as StudentSubmission);
+      if (!isResetArchiveSubmission(row)) {
+        list.push(row as StudentSubmission);
+      }
+    }
+    if (data.length < pageSize) break;
+  }
+  return list;
+}
+
+export async function getAllResetArchiveSummariesDb(): Promise<StudentSubmission[]> {
+  const sb = getServerSupabase();
+  const list: StudentSubmission[] = [];
+  const pageSize = 500;
+  for (let from = 0; ; from += pageSize) {
+    const { data, error } = await sb
+      .from('student_exam_submission_summaries')
+      .select('*')
+      .eq('submitted_by', RESET_ARCHIVE_SUBMITTED_BY)
+      .order('submitted_at', { ascending: false })
+      .range(from, from + pageSize - 1);
+    if (error) throw new Error(`초기화 이력 요약 조회 실패: ${error.message}`);
+    if (!data?.length) break;
+    for (const row of data) {
+      list.push({
+        ...(row as StudentSubmission),
+        exam_id: stripResetArchiveSuffix(String(row.exam_id || '')),
+        is_reset_archive: true,
+      } as StudentSubmission);
     }
     if (data.length < pageSize) break;
   }
@@ -218,7 +264,69 @@ export async function getSubmissionsByStudentDb(studentId: string): Promise<Stud
     .eq('student_id', studentId)
     .order('submitted_at', { ascending: false });
   if (error) throw new Error(`학생 제출 기록 조회 실패: ${error.message}`);
-  return (data || []).map((r: any) => r.payload as StudentSubmission).filter(Boolean);
+  return (data || [])
+    .map((r: any) => r.payload as StudentSubmission)
+    .filter((p) => Boolean(p) && !isResetArchiveSubmission(p));
+}
+
+export async function getResetArchivesByStudentDb(studentId: string): Promise<StudentSubmission[]> {
+  const sb = getServerSupabase();
+  const { data, error } = await sb
+    .from('student_exam_submissions')
+    .select('payload')
+    .eq('student_id', studentId)
+    .eq('submitted_by', RESET_ARCHIVE_SUBMITTED_BY)
+    .order('submitted_at', { ascending: false });
+  if (error) throw new Error(`학생 초기화 이력 조회 실패: ${error.message}`);
+  return (data || [])
+    .map((r: any) => r.payload as StudentSubmission)
+    .filter(Boolean)
+    .map((p) => ({
+      ...p,
+      exam_id: stripResetArchiveSuffix(String(p.exam_id || '')),
+      is_reset_archive: true,
+    }));
+}
+
+export async function getResetArchivesByExamDb(examId: string): Promise<StudentSubmission[]> {
+  const sb = getServerSupabase();
+  const archiveExamId = `${examId}${RESET_ARCHIVE_SUFFIX}`;
+  const { data, error } = await sb
+    .from('student_exam_submissions')
+    .select('payload')
+    .eq('exam_id', archiveExamId)
+    .order('submitted_at', { ascending: false });
+  if (error) throw new Error(`시험지 초기화 이력 조회 실패: ${error.message}`);
+  return (data || [])
+    .map((r: any) => r.payload as StudentSubmission)
+    .filter(Boolean)
+    .map((p) => ({
+      ...p,
+      exam_id: examId,
+      is_reset_archive: true,
+    }));
+}
+
+export async function getResetArchiveByStudentAndExamDb(
+  studentId: string,
+  examId: string
+): Promise<StudentSubmission | null> {
+  const sb = getServerSupabase();
+  const archiveExamId = `${examId}${RESET_ARCHIVE_SUFFIX}`;
+  const { data, error } = await sb
+    .from('student_exam_submissions')
+    .select('payload')
+    .eq('student_id', studentId)
+    .eq('exam_id', archiveExamId)
+    .maybeSingle();
+  if (error) throw new Error(`단건 초기화 이력 조회 실패: ${error.message}`);
+  if (!data?.payload) return null;
+  const p = data.payload as StudentSubmission;
+  return {
+    ...p,
+    exam_id: examId,
+    is_reset_archive: true,
+  };
 }
 
 export async function getSubmissionsByExamDb(examId: string): Promise<StudentSubmission[]> {
@@ -291,6 +399,30 @@ export async function upsertSubmissionsDb(subs: StudentSubmission[]): Promise<vo
   }
 }
 
+export async function upsertResetArchiveDb(
+  studentId: string,
+  examId: string,
+  archive: Omit<StudentSubmission, 'id' | 'student_id' | 'exam_id'>
+): Promise<StudentSubmission> {
+  const archiveExamId = `${examId}${RESET_ARCHIVE_SUFFIX}`;
+  const fullRecord: StudentSubmission = {
+    ...archive,
+    id: `${studentId}_${examId}${RESET_ARCHIVE_SUFFIX}`,
+    student_id: studentId,
+    exam_id: archiveExamId,
+    submitted_by: RESET_ARCHIVE_SUBMITTED_BY,
+    has_pending_review: false,
+    pending_count: 0,
+    is_reset_archive: true,
+    original_exam_id: examId,
+  } as StudentSubmission;
+  await upsertSubmissionDb(fullRecord);
+  return {
+    ...fullRecord,
+    exam_id: examId,
+  };
+}
+
 export async function deleteSubmissionByIdDb(id: string): Promise<void> {
   const sb = getServerSupabase();
   const { error } = await sb
@@ -305,6 +437,6 @@ export async function deleteSubmissionsByExamIdDb(examId: string): Promise<void>
   const { error } = await sb
     .from('student_exam_submissions')
     .delete()
-    .eq('exam_id', examId);
+    .in('exam_id', [examId, `${examId}${RESET_ARCHIVE_SUFFIX}`]);
   if (error) throw new Error(`시험지 제출 기록 삭제 실패: ${error.message}`);
 }

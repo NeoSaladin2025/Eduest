@@ -23,7 +23,8 @@ import {
   Loader2,
   Zap,
   Target,
-  CheckSquare
+  CheckSquare,
+  History
 } from 'lucide-react';
 import { ExamPaper, ExamQuestion } from '@/app/api/test2/exam/route';
 import ChoiceTextRenderer from '@/components/ChoiceTextRenderer';
@@ -75,14 +76,20 @@ export interface ChainRoundItem {
   activeQuestions?: ExamQuestion[];
   recallQuestionIds?: Set<string>;
   recallOriginSetMap?: Record<string, number>;
+  isResetArchive?: boolean;
+  resetAt?: string;
+  attemptNumber?: number;
+  wrongQuestionNumbers?: number[];
+  resetScope?: 'full' | 'selective_round';
 }
 
 interface TreasureDetailModalProps {
   student: Student;
   initialExam: ExamPaper;
-  initialSubmission: any;
+  initialSubmission: any | null;
   allExams: ExamPaper[];
   allSubmissions: any[];
+  resetArchives?: any[];
   onClose: () => void;
   onCreateWrongExam: (
     student: Student,
@@ -125,6 +132,7 @@ export default function TreasureDetailModal({
   initialSubmission,
   allExams,
   allSubmissions,
+  resetArchives = [],
   onClose,
   onCreateWrongExam,
   isCreatingWrongExam = false,
@@ -137,7 +145,7 @@ export default function TreasureDetailModal({
   const [localSubmissions, setLocalSubmissions] = useState<Record<string, any>>({});
 
   // 1. 체인 탐색: 동일 base_exam_title을 공유하거나 부모-자식으로 연결된 이 학생의 모든 회차 시험지 정렬
-  const { roundChain, installmentInfo } = useMemo(() => {
+  const { roundChain, installmentInfo, resetHistoryItems } = useMemo(() => {
     const currentBase = parseExamRoundAndBaseTitle(
       initialExam.base_exam_title || initialExam.title
     ).cleanBaseTitle.trim();
@@ -382,18 +390,24 @@ export default function TreasureDetailModal({
           ? getInstallmentDeliveredQuestions(initialExam.questions || [], instCfg, coords.setIndex, coords.setRound, effInitialSub?.answers)
           : null;
 
+      const isTreasureInit = Boolean(initialExam.is_treasure_hunt || parsed.isTreasure);
+      const isWrongInit = Boolean(initialExam.is_wrong_review || parsed.isWrong);
+      const roundNumInit = initialExam.wrong_round ?? parsed.currentRound;
+      const isOrigInit = !isWrongInit && !isTreasureInit && roundNumInit === 0;
+
       list.push({
         keyId: initialExam.id,
         exam: initialExam,
-        round: initialExam.wrong_round ?? parsed.currentRound ?? 1,
-        roundLabel:
-          isInst && coords
-            ? `보물회수 세트${coords.setIndex + 1}·${coords.setRound}바퀴`
-            : parsed.isTreasure
-            ? `보물회수 ${parsed.currentRound || 1}회차`
-            : '보물회수 1회차',
-        isOriginal: false,
-        isTreasure: true,
+        round: isOrigInit ? 0 : roundNumInit > 0 ? roundNumInit : 1,
+        roundLabel: isOrigInit
+          ? '원본 시험'
+          : isInst && coords
+          ? `보물회수 세트${coords.setIndex + 1}·${coords.setRound}바퀴`
+          : isTreasureInit
+          ? `보물회수 ${roundNumInit || 1}회차`
+          : `오답 ${roundNumInit || 1}회차`,
+        isOriginal: isOrigInit,
+        isTreasure: isTreasureInit,
         isTwin: Boolean(initialExam.is_twin_variant || parsed.isTwin),
         durationMin:
           isInst && instCfg && coords && delivered
@@ -422,16 +436,133 @@ export default function TreasureDetailModal({
       list.sort((a, b) => a.round - b.round);
     }
 
-    return { roundChain: list, installmentInfo: detectedInstallment };
-  }, [allExams, allSubmissions, initialExam, initialSubmission, student.id, localSubmissions]);
-
-  // 현재 활성화된 탭: 사용자가 '상세보기'를 누른 시험지(initialExam)를 우선 선택 (할부 시험지면 해당 시험지의 최신 바퀴)
-  const [activeTab, setActiveTab] = useState<string>(() => {
-    const matchingItems = roundChain.filter((c) => c.exam.id === initialExam.id);
-    if (matchingItems.length > 0) {
-      return matchingItems[matchingItems.length - 1].keyId;
+    // 초기화 이력 아카이브 아이템 구성 (연결된 모든 체인 시험지 대상)
+    const matchedExamMap = new Map<string, ExamPaper>(matchedExams.map((e) => [e.id, e]));
+    if (!matchedExamMap.has(initialExam.id)) {
+      matchedExamMap.set(initialExam.id, initialExam);
     }
-    return roundChain[0]?.keyId || initialExam.id;
+
+    const resetItems: ChainRoundItem[] = [];
+    (resetArchives || []).forEach((arch: any) => {
+      const targetExamId = arch.original_exam_id || arch.exam_id;
+      const matchedEx = matchedExamMap.get(targetExamId);
+      if (!matchedEx) return;
+      const parsedEx = parseExamRoundAndBaseTitle(matchedEx.title);
+      const isTreasureEx = Boolean(matchedEx.is_treasure_hunt || parsedEx.isTreasure);
+      const isWrongEx = Boolean(matchedEx.is_wrong_review || parsedEx.isWrong);
+      const isTwinEx = Boolean(
+        matchedEx.is_twin_variant ||
+          parsedEx.isTwin ||
+          (Array.isArray(matchedEx.questions) && matchedEx.questions.some((q: any) => q.is_twin))
+      );
+      const instCfgEx = matchedEx.treasure_config?.installment;
+      const isInstEx = Boolean(instCfgEx?.enabled && Array.isArray(instCfgEx.sets) && instCfgEx.sets.length > 0);
+      const baseDurEx = resolveTreasureBaseDuration(matchedEx.treasure_config, Number(matchedEx.duration_min) || 0);
+
+      const archHistList: any[] = Array.isArray(arch.round_history) ? arch.round_history : [];
+      archHistList.forEach((rh: any, idx: number) => {
+        const attemptNum = Number(rh.attempt_number) || idx + 1;
+        const hasCoords = typeof rh.set_index === 'number' && typeof rh.set_round === 'number';
+        const delivered =
+          isInstEx && instCfgEx && hasCoords
+            ? getInstallmentDeliveredQuestions(
+                matchedEx.questions || [],
+                instCfgEx,
+                rh.set_index,
+                rh.set_round,
+                rh.answers
+              )
+            : null;
+        const activeQs = delivered?.questions || matchedEx.questions || [];
+        const wrongNums: number[] = Array.isArray(rh.wrong_question_numbers)
+          ? rh.wrong_question_numbers
+          : activeQs
+              .map((q, qIdx) => {
+                const a = rh.answers?.[q.id];
+                if (a && a.is_correct === false) {
+                  return typeof q.question_number === 'number' ? q.question_number : qIdx + 1;
+                }
+                return null;
+              })
+              .filter((n): n is number => n !== null);
+
+        const rLabel =
+          rh.round_label ||
+          (hasCoords
+            ? `보물회수 세트${rh.set_index + 1}·${rh.set_round}바퀴${isTwinEx ? ' (쌍둥이)' : ''}`
+            : !isWrongEx && !isTreasureEx
+            ? '원본 시험'
+            : `${isTreasureEx ? '보물회수' : '오답'} ${Number(rh.round) || 1}회차${isTwinEx ? ' (쌍둥이)' : ''}`);
+
+        const roundDurationMin =
+          isInstEx && instCfgEx && hasCoords && delivered
+            ? calculateInstallmentRoundDuration(
+                baseDurEx,
+                matchedEx.questions?.length || 0,
+                delivered.questions.length,
+                rh.set_round,
+                matchedEx.treasure_config!,
+                rh.set_index
+              )
+            : Number(matchedEx.duration_min) || 0;
+
+        resetItems.push({
+          keyId: `reset_${matchedEx.id}_a${attemptNum}_${idx}`,
+          exam: matchedEx,
+          round: Number(rh.round) || 0,
+          roundLabel: rLabel,
+          isOriginal: !isWrongEx && !isTreasureEx && (Number(rh.round) || 0) === 0,
+          isTreasure: isTreasureEx,
+          isTwin: isTwinEx,
+          durationMin: roundDurationMin,
+          submission: {
+            ...arch,
+            exam_id: matchedEx.id,
+            score: rh.score,
+            correct_count: rh.correct_count,
+            total_questions: rh.total_questions || activeQs.length,
+            submitted_at: rh.submitted_at,
+            answers: rh.answers || {},
+          },
+          totalSpentSec: Number(rh.total_spent_sec) || 0,
+          score: rh.score !== undefined ? Number(rh.score) : null,
+          correctCount: Number(rh.correct_count) || 0,
+          totalQuestions: Number(rh.total_questions) || activeQs.length,
+          submittedAt: rh.submitted_at || null,
+          setIndex: typeof rh.set_index === 'number' ? rh.set_index : undefined,
+          setRound: typeof rh.set_round === 'number' ? rh.set_round : undefined,
+          isInstallmentRound: Boolean(isInstEx && hasCoords),
+          activeQuestions: delivered?.questions,
+          recallQuestionIds: delivered?.recallQuestionIds,
+          recallOriginSetMap: delivered?.recallOriginSetMap,
+          isResetArchive: true,
+          resetAt: rh.reset_at,
+          attemptNumber: attemptNum,
+          wrongQuestionNumbers: wrongNums,
+          resetScope: rh.reset_scope,
+        });
+      });
+    });
+    resetItems.sort((a, b) => (a.attemptNumber || 0) - (b.attemptNumber || 0));
+
+    return { roundChain: list, installmentInfo: detectedInstallment, resetHistoryItems: resetItems };
+  }, [allExams, allSubmissions, initialExam, initialSubmission, student.id, localSubmissions, resetArchives]);
+
+  // 현재 활성화된 탭: 현재 응시가 있으면 클릭한 시험지(initialExam)의 탭을 우선, 현재 미응시인데 초기화 이력이 있으면 최신 초기화 이력 탭을 우선 선택
+  const [activeTab, setActiveTab] = useState<string>(() => {
+    const matchingActive = roundChain.filter((c) => c.exam.id === initialExam.id && c.submission !== null);
+    if (matchingActive.length > 0) {
+      return matchingActive[matchingActive.length - 1].keyId;
+    }
+    const matchingReset = resetHistoryItems.filter((r) => r.exam.id === initialExam.id);
+    if (matchingReset.length > 0) {
+      return matchingReset[matchingReset.length - 1].keyId;
+    }
+    const matchingAny = roundChain.filter((c) => c.exam.id === initialExam.id);
+    if (matchingAny.length > 0) {
+      return matchingAny[matchingAny.length - 1].keyId;
+    }
+    return roundChain[0]?.keyId || resetHistoryItems[0]?.keyId || initialExam.id;
   });
 
   // 창 크기 모드 ('default' | 'wide' 여백 확대 | 'fullscreen' 풀스크린)
@@ -454,17 +585,25 @@ export default function TreasureDetailModal({
     }
   }, []);
 
-  // 현재 선택된 회차 정보
+  // 현재 선택된 회차 정보 (활성 회차 또는 초기화 이력 아카이브)
   const selectedChainItem = useMemo(() => {
     return (
+      resetHistoryItems.find((r) => r.keyId === activeTab) ||
       roundChain.find((c) => c.keyId === activeTab || c.exam.id === activeTab) ||
-      roundChain[roundChain.length - 1]
+      roundChain[roundChain.length - 1] ||
+      resetHistoryItems[resetHistoryItems.length - 1]
     );
-  }, [roundChain, activeTab]);
+  }, [roundChain, resetHistoryItems, activeTab]);
 
   // 현재 탭이 '원본 시험' 단독 뷰인지 여부 (원본 시험에서 상세보기를 연 경우 뜬금없는 보물회수 KPI 대신 원본 시험 정보 우선 표시)
+  const isViewingResetHistoryTab = Boolean(
+    selectedChainItem?.isResetArchive && activeTab !== 'matrix' && activeTab !== 'selection'
+  );
   const isViewingOriginalTab = Boolean(
-    selectedChainItem?.isOriginal && activeTab !== 'matrix' && activeTab !== 'selection'
+    selectedChainItem?.isOriginal &&
+      !selectedChainItem?.isResetArchive &&
+      activeTab !== 'matrix' &&
+      activeTab !== 'selection'
   );
 
   // 로컬 채점 수정 중인 문항 ID
@@ -753,9 +892,9 @@ export default function TreasureDetailModal({
     };
   }, [selectedChainItem, currentSubmission]);
 
-  // 채점 수동 수정 핸들러 (할부 세트·바퀴 좌표 함께 전달)
+  // 채점 수동 수정 핸들러 (할부 세트·바퀴 좌표 함께 전달, 초기화 아카이브는 읽기 전용)
   const handleToggleGrade = async (questionId: string, currentIsCorrect: boolean) => {
-    if (!onOverrideGrade || !selectedChainItem) return;
+    if (!onOverrideGrade || !selectedChainItem || selectedChainItem.isResetArchive) return;
     try {
       setOverridingQuestionId(questionId);
       const updatedSub = await onOverrideGrade(
@@ -821,13 +960,19 @@ export default function TreasureDetailModal({
                 </span>
                 <span
                   className={`font-black text-xs flex items-center gap-1 px-2 py-0.5 rounded-full border ${
-                    isViewingOriginalTab
+                    isViewingResetHistoryTab
+                      ? 'text-sky-300 bg-sky-400/10 border-sky-400/20'
+                      : isViewingOriginalTab
                       ? 'text-emerald-300 bg-emerald-400/10 border-emerald-400/20'
                       : 'text-amber-400 bg-amber-400/10 border-amber-400/20'
                   }`}
                 >
-                  <Award size={13} />
-                  {isViewingOriginalTab ? '원본 시험 상세 리포트' : '보물회수 정복 리포트'}
+                  {isViewingResetHistoryTab ? <History size={13} /> : <Award size={13} />}
+                  {isViewingResetHistoryTab
+                    ? `초기화 응시 이력 (${selectedChainItem?.attemptNumber || 1}차)`
+                    : isViewingOriginalTab
+                    ? '원본 시험 상세 리포트'
+                    : '보물회수 정복 리포트'}
                 </span>
               </div>
               <h2 className="text-sm font-semibold text-slate-300 mt-0.5 line-clamp-1" title={cleanBaseTitle}>
@@ -904,7 +1049,102 @@ export default function TreasureDetailModal({
         </div>
 
         {/* ======================= 2. 종합 KPI 요약 배너 ======================= */}
-        {isViewingOriginalTab && selectedChainItem ? (
+        {isViewingResetHistoryTab && selectedChainItem ? (
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 p-4 bg-slate-50 border-b border-slate-200 shrink-0">
+            {/* 초기화 이력 회차 */}
+            <div className="bg-white p-3 rounded-2xl border border-indigo-200/80 shadow-2xs">
+              <span className="text-[11px] font-bold text-indigo-500 block flex items-center gap-1">
+                <History size={12} />
+                초기화 보존 이력
+              </span>
+              <div className="flex items-baseline gap-1.5 mt-1">
+                <span className="text-xl font-black text-slate-800">
+                  {selectedChainItem.attemptNumber || 1}차 시도
+                </span>
+                <span className="text-[10px] font-bold text-slate-400">
+                  ({selectedChainItem.roundLabel})
+                </span>
+              </div>
+              <span className="text-[10px] text-indigo-600 font-semibold block mt-0.5 line-clamp-1">
+                {selectedChainItem.resetAt
+                  ? `초기화: ${new Date(selectedChainItem.resetAt).toLocaleString('ko-KR', {
+                      month: 'numeric',
+                      day: 'numeric',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}`
+                  : '초기화 보관 기록'}
+              </span>
+            </div>
+
+            {/* 당시 점수 */}
+            <div className="bg-white p-3 rounded-2xl border border-slate-200/80 shadow-2xs">
+              <span className="text-[11px] font-bold text-slate-400 block flex items-center gap-1">
+                <TrendingUp size={12} className="text-emerald-500" />
+                당시 점수
+              </span>
+              <div className="flex items-baseline gap-1.5 mt-1">
+                <span className="text-xl font-black text-violet-600">
+                  {selectedChainItem.score ?? 0}점
+                </span>
+                <span className="text-xs font-bold text-slate-500">
+                  ({selectedChainItem.correctCount}/{selectedChainItem.totalQuestions})
+                </span>
+              </div>
+              <span className="text-[10px] text-slate-500 font-medium block mt-0.5">
+                {selectedChainItem.submittedAt
+                  ? `제출: ${new Date(selectedChainItem.submittedAt).toLocaleString('ko-KR', {
+                      month: 'numeric',
+                      day: 'numeric',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}`
+                  : '제출 시각 기록'}
+              </span>
+            </div>
+
+            {/* 당시 소요 시간 */}
+            <div className="bg-white p-3 rounded-2xl border border-slate-200/80 shadow-2xs">
+              <span className="text-[11px] font-bold text-slate-400 block flex items-center gap-1">
+                <Clock size={12} className="text-amber-500" />
+                당시 소요 시간
+              </span>
+              <div className="flex items-baseline gap-1.5 mt-1">
+                <span className="text-xl font-black text-slate-800">
+                  {selectedChainItem.totalSpentSec > 0
+                    ? formatDuration(selectedChainItem.totalSpentSec)
+                    : '지필 채점'}
+                </span>
+              </div>
+              <span className="text-[10px] text-slate-500 font-semibold block mt-0.5 line-clamp-1">
+                {selectedChainItem.durationMin > 0
+                  ? `제한 시간 ${selectedChainItem.durationMin}분`
+                  : '제한 시간 자율'}
+              </span>
+            </div>
+
+            {/* 당시 오답 문항 번호 요약 */}
+            <div className="bg-white p-3 rounded-2xl border border-rose-200/80 shadow-2xs">
+              <span className="text-[11px] font-bold text-rose-500 block flex items-center gap-1">
+                <XCircle size={12} />
+                틀린 문항 분석
+              </span>
+              <div className="flex items-baseline gap-1.5 mt-1">
+                <span className="text-xl font-black text-rose-600">
+                  {(selectedChainItem.wrongQuestionNumbers || []).length}문항
+                </span>
+                <span className="text-xs font-bold text-slate-400">
+                  오답
+                </span>
+              </div>
+              <span className="text-[10px] text-rose-700 font-bold block mt-0.5 line-clamp-1">
+                {(selectedChainItem.wrongQuestionNumbers || []).length > 0
+                  ? `오답 번호: ${selectedChainItem.wrongQuestionNumbers!.map((n) => `${n}번`).join(', ')}`
+                  : '전 문항 정답!'}
+              </span>
+            </div>
+          </div>
+        ) : isViewingOriginalTab && selectedChainItem ? (
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3 p-4 bg-slate-50 border-b border-slate-200 shrink-0">
             {/* 원본 시험 응시 상태 */}
             <div className="bg-white p-3 rounded-2xl border border-slate-200/80 shadow-2xs">
@@ -1122,7 +1362,7 @@ export default function TreasureDetailModal({
         )}
 
         {/* ======================= 2-1. 할부·누적 세트별 진행 미니 로드맵 ======================= */}
-        {installmentInfo && !isViewingOriginalTab && (
+        {installmentInfo && !isViewingOriginalTab && !isViewingResetHistoryTab && (
           <div className="px-6 py-2.5 bg-indigo-50/50 border-b border-indigo-100 shrink-0">
             <div className="flex items-center justify-between gap-2 mb-1.5">
               <span className="text-[11px] font-black text-indigo-900 flex items-center gap-1.5">
@@ -1191,6 +1431,8 @@ export default function TreasureDetailModal({
                   ? '📈 회차별 통합 비교 뷰 (Matrix)'
                   : activeTab === 'selection'
                   ? '🎯 문항별 누적 성적 & 다음 보물회수 선별'
+                  : selectedChainItem?.isResetArchive
+                  ? `🕒 초기화 ${selectedChainItem.attemptNumber || 1}차 (${selectedChainItem.roundLabel})`
                   : selectedChainItem?.roundLabel}
               </span>
             </div>
@@ -1217,7 +1459,15 @@ export default function TreasureDetailModal({
                   <>
                     <span className="text-slate-300">|</span>
                     <span className="text-[11px] text-slate-400">
-                      제출: {new Date(selectedChainItem.submittedAt).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' })}
+                      제출: {new Date(selectedChainItem.submittedAt).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                    </span>
+                  </>
+                )}
+                {selectedChainItem.isResetArchive && selectedChainItem.resetAt && (
+                  <>
+                    <span className="text-slate-300">|</span>
+                    <span className="text-[11px] text-indigo-500 font-bold">
+                      초기화: {new Date(selectedChainItem.resetAt).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
                     </span>
                   </>
                 )}
@@ -1318,6 +1568,64 @@ export default function TreasureDetailModal({
                 {selectedQuestionIds.size}
               </span>
             </button>
+
+            {/* 🕒 초기화 응시 이력 아카이브 탭 목록 */}
+            {resetHistoryItems.length > 0 && (
+              <div className="w-full pt-2 mt-1 border-t border-slate-100 flex flex-wrap items-center gap-1.5">
+                <span className="text-[10px] font-black text-indigo-600 flex items-center gap-1 mr-1">
+                  <History size={12} />
+                  초기화 이력 ({resetHistoryItems.length}회):
+                </span>
+                {resetHistoryItems.map((rItem) => {
+                  const isActive = activeTab === rItem.keyId;
+                  const wrongCount = (rItem.wrongQuestionNumbers || []).length;
+                  const shortDate = rItem.submittedAt
+                    ? new Date(rItem.submittedAt).toLocaleDateString('ko-KR', { month: 'numeric', day: 'numeric' })
+                    : '';
+                  return (
+                    <button
+                      key={rItem.keyId}
+                      type="button"
+                      onClick={() => setActiveTab(rItem.keyId)}
+                      className={`px-2.5 py-1 rounded-xl text-[11px] font-black transition-all flex items-center gap-1.5 cursor-pointer ${
+                        isActive
+                          ? 'bg-indigo-600 text-white shadow-sm shadow-indigo-600/25 scale-[1.02]'
+                          : 'bg-indigo-50/70 text-indigo-800 hover:bg-indigo-100 border border-indigo-200/80'
+                      }`}
+                      title={`제출: ${rItem.submittedAt ? new Date(rItem.submittedAt).toLocaleString() : '-'} / 초기화: ${rItem.resetAt ? new Date(rItem.resetAt).toLocaleString() : '-'}`}
+                    >
+                      <History size={11} />
+                      <span>
+                        {rItem.attemptNumber}차 · {rItem.roundLabel}
+                      </span>
+                      {shortDate && (
+                        <span className={`text-[10px] ${isActive ? 'text-indigo-200' : 'text-indigo-500'}`}>
+                          ({shortDate})
+                        </span>
+                      )}
+                      <span
+                        className={`px-1.5 py-0.2 rounded text-[10px] font-black ${
+                          isActive
+                            ? 'bg-indigo-700 text-white'
+                            : 'bg-white text-indigo-700 border border-indigo-200'
+                        }`}
+                      >
+                        {rItem.score}점
+                      </span>
+                      {wrongCount > 0 && (
+                        <span
+                          className={`text-[10px] font-bold ${
+                            isActive ? 'text-rose-200' : 'text-rose-600'
+                          }`}
+                        >
+                          오답 {wrongCount}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
 
@@ -1613,6 +1921,46 @@ export default function TreasureDetailModal({
           ) : (
             /* ===================== [B] 단일 선택 회차 상세 뷰 ===================== */
             <div className="space-y-6">
+              {selectedChainItem.isResetArchive && (
+                <div className="p-4 rounded-2xl bg-indigo-50/90 border border-indigo-200 flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="px-2 py-0.5 rounded-md bg-indigo-600 text-white font-black text-[11px]">
+                        초기화 {selectedChainItem.attemptNumber || 1}차 보존 이력
+                      </span>
+                      <span className="font-black text-indigo-950">
+                        {selectedChainItem.roundLabel} · {selectedChainItem.score}점 ({selectedChainItem.correctCount}/{selectedChainItem.totalQuestions}문항)
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-indigo-700 font-medium flex flex-wrap items-center gap-3">
+                      {selectedChainItem.submittedAt && (
+                        <span>제출 일시: {new Date(selectedChainItem.submittedAt).toLocaleString()}</span>
+                      )}
+                      {selectedChainItem.resetAt && (
+                        <span>초기화 일시: {new Date(selectedChainItem.resetAt).toLocaleString()}</span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="text-[11px] font-black text-rose-700">당시 틀린 문항:</span>
+                    {(selectedChainItem.wrongQuestionNumbers || []).length > 0 ? (
+                      selectedChainItem.wrongQuestionNumbers!.map((qNum) => (
+                        <span
+                          key={qNum}
+                          className="px-2 py-0.5 rounded-lg bg-rose-100 text-rose-800 border border-rose-200 font-black text-[11px]"
+                        >
+                          {qNum}번
+                        </span>
+                      ))
+                    ) : (
+                      <span className="px-2 py-0.5 rounded-lg bg-emerald-100 text-emerald-800 font-black text-[11px]">
+                        없음 (만점)
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {/* 회차 타임어택 & 문항별 소요시간 비주얼 차트 카드 */}
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
                 {/* 차트 1: 타임어택 제한 시간 vs 실사용 시간 게이지 */}
@@ -1926,7 +2274,7 @@ export default function TreasureDetailModal({
                               </button>
                             )}
 
-                            {onOverrideGrade && (
+                            {onOverrideGrade && !selectedChainItem.isResetArchive && (
                               <button
                                 type="button"
                                 onClick={() => handleToggleGrade(q.id, isCorrect)}

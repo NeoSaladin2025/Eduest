@@ -1008,13 +1008,20 @@ export default function StudentTest2View({
                 if (rawCoords) savedCoords = JSON.parse(rawCoords);
               } catch {}
             }
-            if (savedCoords && typeof savedCoords.setIndex === 'number' && typeof savedCoords.setRound === 'number') {
-              resolvedSetIdx = savedCoords.setIndex;
-              resolvedSetRound = savedCoords.setRound;
+            const isSavedCoordsValid =
+              savedCoords &&
+              typeof savedCoords.setIndex === 'number' &&
+              typeof savedCoords.setRound === 'number' &&
+              !instProg.sets[savedCoords.setIndex]?.completedRoundsList.includes(savedCoords.setRound);
+
+            if (isSavedCoordsValid && savedCoords) {
+              resolvedSetIdx = savedCoords.setIndex!;
+              resolvedSetRound = savedCoords.setRound!;
             } else if (
               !forceNewRound &&
               typeof serverProgress?.installment_set_index === 'number' &&
-              typeof serverProgress?.installment_set_round === 'number'
+              typeof serverProgress?.installment_set_round === 'number' &&
+              !instProg.sets[serverProgress.installment_set_index]?.completedRoundsList.includes(serverProgress.installment_set_round)
             ) {
               resolvedSetIdx = serverProgress.installment_set_index;
               resolvedSetRound = serverProgress.installment_set_round;

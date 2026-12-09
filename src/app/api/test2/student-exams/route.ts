@@ -5,10 +5,14 @@ import { areMathAnswersEquivalent } from "@/lib/mathFormulaUtils";
 import { canStudentAccessExam } from "@/lib/personalExamLock";
 import { requireMenuPermission } from "@/lib/teacherPermissionServer";
 import {
+  getAllResetArchiveSummariesDb,
   getAllSubmissionSummariesDb,
   getAllSubmissionsDb,
   getExamPaperByIdDb,
   getExamPapersByStudentDb,
+  getResetArchiveByStudentAndExamDb,
+  getResetArchivesByExamDb,
+  getResetArchivesByStudentDb,
   getSubmissionByStudentAndExamDb,
   getSubmissionsByExamDb,
   getSubmissionsByStudentDb,
@@ -40,6 +44,14 @@ export interface RoundHistoryItem {
   answers: StudentSubmission["answers"];
 }
 
+export interface ResetHistoryItem extends RoundHistoryItem {
+  attempt_number: number;
+  round_label: string;
+  reset_at: string;
+  reset_scope: 'full' | 'selective_round';
+  wrong_question_numbers?: number[];
+}
+
 export interface StudentSubmission {
   id: string; // `${studentId}_${examId}`
   student_id: string;
@@ -55,6 +67,8 @@ export interface StudentSubmission {
   current_round?: number;
   completed_rounds?: number;
   round_history?: RoundHistoryItem[];
+  is_reset_archive?: boolean;
+  original_exam_id?: string;
   answers: {
     [questionId: string]: {
       user_answer: string;
@@ -197,8 +211,27 @@ export async function GET(req: NextRequest) {
     const examId = searchParams.get("examId");
 
     if (mode === "all_submission_summaries") {
-      const submissions = await getAllSubmissionSummariesDb();
-      return NextResponse.json({ success: true, submissions });
+      const [submissions, resetArchives] = await Promise.all([
+        getAllSubmissionSummariesDb(),
+        getAllResetArchiveSummariesDb(),
+      ]);
+      return NextResponse.json({ success: true, submissions, resetArchives });
+    }
+
+    if (mode === "reset_history") {
+      if (studentId && examId) {
+        const archive = await getResetArchiveByStudentAndExamDb(studentId, examId);
+        return NextResponse.json({ success: true, archive });
+      }
+      if (studentId) {
+        const archives = await getResetArchivesByStudentDb(studentId);
+        return NextResponse.json({ success: true, archives });
+      }
+      if (examId) {
+        const archives = await getResetArchivesByExamDb(examId);
+        return NextResponse.json({ success: true, archives });
+      }
+      return NextResponse.json({ success: false, error: "studentId 또는 examId가 필요합니다." }, { status: 400 });
     }
 
     if (mode === "submission_detail") {
@@ -216,12 +249,18 @@ export async function GET(req: NextRequest) {
 
     if (mode === "submissions") {
       if (examId) {
-        const submissions = await getSubmissionsByExamDb(examId);
-        return NextResponse.json({ success: true, submissions });
+        const [submissions, resetArchives] = await Promise.all([
+          getSubmissionsByExamDb(examId),
+          getResetArchivesByExamDb(examId),
+        ]);
+        return NextResponse.json({ success: true, submissions, resetArchives });
       }
       if (studentId) {
-        const submissions = await getSubmissionsByStudentDb(studentId);
-        return NextResponse.json({ success: true, submissions });
+        const [submissions, resetArchives] = await Promise.all([
+          getSubmissionsByStudentDb(studentId),
+          getResetArchivesByStudentDb(studentId),
+        ]);
+        return NextResponse.json({ success: true, submissions, resetArchives });
       }
       return NextResponse.json({ success: false, error: "studentId 또는 examId가 필요합니다." }, { status: 400 });
     }
@@ -230,11 +269,12 @@ export async function GET(req: NextRequest) {
       if (!studentId) {
         return NextResponse.json({ success: false, error: "studentId가 필요합니다." }, { status: 400 });
       }
-      const [exams, submissions] = await Promise.all([
+      const [exams, submissions, resetArchives] = await Promise.all([
         getExamPapersByStudentDb(studentId),
         getSubmissionsByStudentDb(studentId),
+        getResetArchivesByStudentDb(studentId),
       ]);
-      return NextResponse.json({ success: true, exams, submissions });
+      return NextResponse.json({ success: true, exams, submissions, resetArchives });
     }
 
     if (!studentId) {

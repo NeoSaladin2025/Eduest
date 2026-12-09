@@ -47,7 +47,8 @@ import {
   FolderKanban,
   BookmarkPlus,
   Edit3,
-  Calculator
+  Calculator,
+  History
 } from 'lucide-react';
 import MathKeypad, { MathFormulaPreview } from '@/components/MathKeypad';
 import { ExamPaper, ExamQuestion, ExamSubQuestion, StudentOverrideConfig } from '@/app/api/test2/exam/route';
@@ -69,6 +70,7 @@ import BatchAssignModal from './BatchAssignModal';
 import BatchFilterChipModal from './BatchFilterChipModal';
 import ScoreTemplateModal from './ScoreTemplateModal';
 import TreasureDetailModal from './TreasureDetailModal';
+import ExamResetModal, { ExamResetApiResult, ExamResetTarget } from './ExamResetModal';
 import ExamChoicesEditModal from './ExamChoicesEditModal';
 import ChoiceTextRenderer from '@/components/ChoiceTextRenderer';
 import { CIRCLED_NUMBERS, generateChoicesFromShortAnswer } from '@/lib/choiceGenerator';
@@ -297,13 +299,23 @@ export default function ExamManagerMain({ onNavigate }: { onNavigate?: (menu: st
   const [batchGradingExam, setBatchGradingExam] = useState<ExamPaper | null>(null);
   const [batchGradingInitialStudentId, setBatchGradingInitialStudentId] = useState<string | undefined>(undefined);
 
-  // 🌟 학생별 응시 상세 모달 (문항별 맞음/틀림/모름 및 소요시간)
-  const [detailStudent, setDetailStudent] = useState<{ student: Student; submission: any; exam: ExamPaper } | null>(null);
+  // 🌟 학생별 응시 상세 모달 (문항별 맞음/틀림/모름 및 소요시간 + 초기화 이력)
+  const [detailStudent, setDetailStudent] = useState<{
+    student: Student;
+    submission: any | null;
+    exam: ExamPaper;
+    resetArchives?: any[];
+  } | null>(null);
   const [overridingQuestionId, setOverridingQuestionId] = useState<string | null>(null);
   const [teacherSolutionModalDriveId, setTeacherSolutionModalDriveId] = useState<string | null>(null);
 
   // 🌟 전체 제출 기록 목록 (학생별 점수 뱃지 및 정렬, 통계용)
   const [allSubmissions, setAllSubmissions] = useState<any[]>([]);
+  // 🌟 초기화 이력 요약 목록 (미응시/재응시 상태에서도 과거 기록 확인 가능)
+  const [resetArchiveSummaries, setResetArchiveSummaries] = useState<any[]>([]);
+  const [examResetArchives, setExamResetArchives] = useState<any[]>([]);
+  const [selectedResultStudentIds, setSelectedResultStudentIds] = useState<Set<string>>(new Set());
+  const [resetModalTargets, setResetModalTargets] = useState<ExamResetTarget[]>([]);
 
   // 👯 쌍둥이 저장소 및 오답 맞춤 시험지 모달 상태
   const [twinStore, setTwinStore] = useState<TwinStoreData | null>(null);
@@ -679,6 +691,11 @@ export default function ExamManagerMain({ onNavigate }: { onNavigate?: (menu: st
       } else {
         setAllSubmissions([]);
       }
+      if (subData?.success && Array.isArray(subData.resetArchives)) {
+        setResetArchiveSummaries(subData.resetArchives);
+      } else {
+        setResetArchiveSummaries([]);
+      }
 
       // 4) 쌍둥이 메타데이터 로드
       await loadTwins();
@@ -755,6 +772,12 @@ export default function ExamManagerMain({ onNavigate }: { onNavigate?: (menu: st
             ...subData.submissions,
           ]);
         }
+        if (subData?.success && Array.isArray(subData.resetArchives)) {
+          setResetArchiveSummaries(prev => [
+            ...prev.filter(a => a.student_id !== targetStudentId),
+            ...subData.resetArchives,
+          ]);
+        }
 
         if (examData?.success && Array.isArray(examData.exams)) {
           const fetchedMap = new Map<string, ExamPaper>(examData.exams.map((ex: ExamPaper) => [ex.id, ex]));
@@ -773,6 +796,9 @@ export default function ExamManagerMain({ onNavigate }: { onNavigate?: (menu: st
         const subData = await subRes.json();
         if (subData?.success && Array.isArray(subData.submissions)) {
           setAllSubmissions(subData.submissions);
+        }
+        if (subData?.success && Array.isArray(subData.resetArchives)) {
+          setResetArchiveSummaries(subData.resetArchives);
         }
 
         // 2) 시험지 목록 최신화
@@ -2153,6 +2179,7 @@ export default function ExamManagerMain({ onNavigate }: { onNavigate?: (menu: st
   // 응시 결과 현황 모달 열기
   const handleOpenResultsModal = async (exam: ExamPaper) => {
     setResultsModalExam(exam);
+    setSelectedResultStudentIds(new Set());
     setLoadingResults(true);
 
     // 🌟 실시간 임시 풀이 진행 데이터 로드
@@ -2176,16 +2203,112 @@ export default function ExamManagerMain({ onNavigate }: { onNavigate?: (menu: st
       } else {
         setExamSubmissions([]);
       }
+      if (subData?.success && Array.isArray(subData.resetArchives)) {
+        setExamResetArchives(subData.resetArchives);
+      } else {
+        setExamResetArchives([]);
+      }
     } catch (e) {
       console.error('Failed to load submissions:', e);
       setExamSubmissions([]);
+      setExamResetArchives([]);
     } finally {
       setLoadingResults(false);
     }
   };
 
-  // 🌟 학생 응시 상세 결과 보기 (요약 상태인 경우 해당 학생 전체 답안 온디맨드 로드)
-  const handleOpenStudentDetail = async (st: Student | undefined, sub: any, targetExam?: ExamPaper) => {
+  // 🌟 시험지 초기화 완료 후 로컬 상태 즉시 동기화
+  const handleExamResetSuccess = (result: ExamResetApiResult) => {
+    const deletedSet = new Set(
+      (result.deletedSubmissionKeys || []).map((k) => `${k.studentId}__${k.examId}`)
+    );
+    const updatedSubMap = new Map<string, any>(
+      (result.updatedSubmissions || []).map((s: any) => [`${s.student_id}__${s.exam_id}`, s])
+    );
+
+    setAllSubmissions((prev) => {
+      const filtered = prev.filter((s) => !deletedSet.has(`${s.student_id}__${s.exam_id}`));
+      const next = filtered.map((s) => updatedSubMap.get(`${s.student_id}__${s.exam_id}`) || s);
+      for (const [key, val] of updatedSubMap.entries()) {
+        if (!next.some((s) => `${s.student_id}__${s.exam_id}` === key)) {
+          next.push(val);
+        }
+      }
+      return next;
+    });
+
+    setExamSubmissions((prev) => {
+      const filtered = prev.filter((s) => !deletedSet.has(`${s.student_id}__${s.exam_id}`));
+      const next = filtered.map((s) => updatedSubMap.get(`${s.student_id}__${s.exam_id}`) || s);
+      for (const [key, val] of updatedSubMap.entries()) {
+        if (
+          resultsModalExam &&
+          val.exam_id === resultsModalExam.id &&
+          !next.some((s) => `${s.student_id}__${s.exam_id}` === key)
+        ) {
+          next.push(val);
+        }
+      }
+      return next;
+    });
+
+    if (Array.isArray(result.updatedArchives) && result.updatedArchives.length > 0) {
+      const archiveMap = new Map<string, any>(
+        result.updatedArchives.map((a: any) => [`${a.student_id}__${a.exam_id}`, a])
+      );
+      const mergeArchiveList = (prev: any[], filterExamId?: string) => {
+        const merged = [...prev];
+        for (const [key, val] of archiveMap.entries()) {
+          if (filterExamId && val.exam_id !== filterExamId) continue;
+          const idx = merged.findIndex((a) => `${a.student_id}__${a.exam_id}` === key);
+          if (idx !== -1) merged[idx] = val;
+          else merged.push(val);
+        }
+        return merged;
+      };
+      setResetArchiveSummaries((prev) => mergeArchiveList(prev));
+      if (resultsModalExam) {
+        setExamResetArchives((prev) => mergeArchiveList(prev, resultsModalExam.id));
+      }
+    }
+
+    if (Array.isArray(result.clearedTempPairs) && result.clearedTempPairs.length > 0) {
+      setStudentTempProgressMap((prev) => {
+        const next = { ...prev };
+        result.clearedTempPairs.forEach((p) => {
+          if (selectedStudentFilterId === p.studentId) {
+            delete next[p.examId];
+          }
+        });
+        return next;
+      });
+      setTempProgressMap((prev) => {
+        const next = { ...prev };
+        result.clearedTempPairs.forEach((p) => {
+          if (resultsModalExam?.id === p.examId) {
+            delete next[p.studentId];
+          }
+        });
+        return next;
+      });
+    }
+
+    if (Array.isArray(result.updatedExams) && result.updatedExams.length > 0) {
+      const updatedExamMap = new Map<string, ExamPaper>(
+        result.updatedExams.map((ex) => [ex.id, ex])
+      );
+      setExams((prev) => prev.map((ex) => updatedExamMap.get(ex.id) || ex));
+      if (resultsModalExam && updatedExamMap.has(resultsModalExam.id)) {
+        setResultsModalExam(updatedExamMap.get(resultsModalExam.id)!);
+      }
+    }
+
+    setSelectedResultStudentIds(new Set());
+    setSelectedExamIds(new Set());
+  };
+
+  // 🌟 학생 응시 상세 결과 보기 (요약 상태인 경우 전체 답안 + 초기화 이력 온디맨드 로드)
+  const handleOpenStudentDetail = async (st: Student | undefined, sub: any | null, targetExam?: ExamPaper) => {
     const examToUse = targetExam || resultsModalExam;
     let studentToUse = st;
     if (!studentToUse && sub?.student_id) {
@@ -2194,25 +2317,49 @@ export default function ExamManagerMain({ onNavigate }: { onNavigate?: (menu: st
     if (!studentToUse && examToUse?.target_student_id) {
       studentToUse = students.find(s => s.id === examToUse.target_student_id);
     }
-    if (!studentToUse || !sub || !examToUse) return;
+    if (!studentToUse || !examToUse) return;
 
     let resolvedSub = sub;
-    if (!resolvedSub.answers) {
-      try {
-        const res = await fetch(`/api/test2/student-exams?mode=submissions&studentId=${encodeURIComponent(studentToUse.id)}`, {
+    let loadedResetArchives: any[] = [];
+    const needsFullSub = Boolean(resolvedSub && !resolvedSub.answers);
+
+    try {
+      const [subRes, resetRes] = await Promise.all([
+        needsFullSub
+          ? fetch(`/api/test2/student-exams?mode=submissions&studentId=${encodeURIComponent(studentToUse.id)}`, {
+              cache: 'no-store',
+            })
+              .then((r) => r.json())
+              .catch(() => null)
+          : Promise.resolve(null),
+        fetch(`/api/test2/student-exams?mode=reset_history&studentId=${encodeURIComponent(studentToUse.id)}`, {
           cache: 'no-store',
-        });
-        const data = await res.json();
-        if (data?.success && Array.isArray(data.submissions)) {
-          const fullMap = new Map<string, any>(data.submissions.map((s: any) => [s.exam_id, s]));
-          setAllSubmissions(prev => prev.map(s => (s.student_id === studentToUse!.id ? (fullMap.get(s.exam_id) || s) : s)));
-          resolvedSub = fullMap.get(examToUse.id) || resolvedSub;
-        }
-      } catch (err) {
-        console.error('Failed to load full submission detail:', err);
+        })
+          .then((r) => r.json())
+          .catch(() => null),
+      ]);
+
+      if (subRes?.success && Array.isArray(subRes.submissions)) {
+        const fullMap = new Map<string, any>(subRes.submissions.map((s: any) => [s.exam_id, s]));
+        setAllSubmissions(prev => prev.map(s => (s.student_id === studentToUse!.id ? (fullMap.get(s.exam_id) || s) : s)));
+        resolvedSub = fullMap.get(examToUse.id) || resolvedSub;
       }
+
+      if (resetRes?.success && Array.isArray(resetRes.archives)) {
+        loadedResetArchives = resetRes.archives;
+      }
+    } catch (err) {
+      console.error('Failed to load full submission detail / reset history:', err);
     }
-    setDetailStudent({ student: studentToUse, submission: resolvedSub, exam: examToUse });
+
+    if (!resolvedSub && loadedResetArchives.length === 0) return;
+
+    setDetailStudent({
+      student: studentToUse,
+      submission: resolvedSub,
+      exam: examToUse,
+      resetArchives: loadedResetArchives,
+    });
   };
 
   // 1-1. 쌍둥이 데이터 로드
@@ -3886,117 +4033,197 @@ export default function ExamManagerMain({ onNavigate }: { onNavigate?: (menu: st
                       })()}
 
                       {/* 🌟 특정 학생 필터가 걸려있을 때: 해당 학생의 점수 / 미응시 뱃지 직관적 노출 */}
-                      {isSingleStudentMode ? (
-                        studentSub ? (
-                          <div className="bg-emerald-50 border border-emerald-200/80 rounded-2xl p-3 flex items-center justify-between text-xs">
-                            <div>
-                              {(() => {
-                                const subInstSummary = getInstallmentSubmissionSummary(exam, studentSub);
-                                return (
-                                  <div className="flex items-center gap-1.5 flex-wrap">
-                                    <span className="text-base">🎯</span>
-                                    {subInstSummary?.latestCoords && (
-                                      <span className="text-[10px] font-black text-emerald-800 bg-white/90 px-1.5 py-0.5 rounded border border-emerald-200">
-                                        세트{subInstSummary.latestCoords.setIndex + 1}·{subInstSummary.latestCoords.setRound}바퀴
+                      {isSingleStudentMode ? (() => {
+                        const studentResetArchive = resetArchiveSummaries.find(
+                          (a) => a.exam_id === exam.id && a.student_id === selectedStudentFilterId
+                        );
+                        const resetHistList = Array.isArray(studentResetArchive?.round_history)
+                          ? studentResetArchive.round_history
+                          : [];
+                        const resetHistCount = resetHistList.length;
+                        const latestResetHist = resetHistCount > 0 ? resetHistList[resetHistCount - 1] : null;
+
+                        if (studentSub) {
+                          return (
+                            <div className="bg-emerald-50 border border-emerald-200/80 rounded-2xl p-3 flex items-center justify-between gap-2 text-xs">
+                              <div className="min-w-0">
+                                {(() => {
+                                  const subInstSummary = getInstallmentSubmissionSummary(exam, studentSub);
+                                  return (
+                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                      <span className="text-base">🎯</span>
+                                      {subInstSummary?.latestCoords && (
+                                        <span className="text-[10px] font-black text-emerald-800 bg-white/90 px-1.5 py-0.5 rounded border border-emerald-200">
+                                          세트{subInstSummary.latestCoords.setIndex + 1}·{subInstSummary.latestCoords.setRound}바퀴
+                                        </span>
+                                      )}
+                                      <span className="font-black text-emerald-950 text-sm">{studentSub.score}점</span>
+                                      <span className="text-[11px] font-bold text-emerald-700">
+                                        ({studentSub.correct_count} / {studentSub.total_questions}문항 정답)
                                       </span>
-                                    )}
-                                    <span className="font-black text-emerald-950 text-sm">{studentSub.score}점</span>
-                                    <span className="text-[11px] font-bold text-emerald-700">
-                                      ({studentSub.correct_count} / {studentSub.total_questions}문항 정답)
+                                      {resetHistCount > 0 && (
+                                        <span
+                                          className="text-[10px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-1.5 py-0.5 rounded"
+                                          title="초기화 후 재응시한 시험지입니다 (상세보기에서 과거 이력 확인 가능)"
+                                        >
+                                          이전 이력 {resetHistCount}회
+                                        </span>
+                                      )}
+                                    </div>
+                                  );
+                                })()}
+                                {studentSub.submitted_at && (
+                                  <span className="text-[10px] text-slate-400 font-medium block mt-0.5">
+                                    응시: {new Date(studentSub.submitted_at).toLocaleDateString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const st = students.find(s => s.id === selectedStudentFilterId);
+                                    handleOpenStudentDetail(st, studentSub, exam);
+                                  }}
+                                  className="px-2.5 py-1 bg-white border border-emerald-300 rounded-xl text-emerald-800 font-black text-[11px] hover:bg-emerald-100 shadow-2xs transition-all cursor-pointer"
+                                >
+                                  상세 보기
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const st = students.find(s => s.id === selectedStudentFilterId);
+                                    handleCreateWrongExam(st, studentSub, exam);
+                                  }}
+                                  disabled={creatingWrongExamModal}
+                                  className="px-2.5 py-1 bg-gradient-to-r from-amber-500 via-rose-500 to-rose-600 hover:from-amber-600 hover:to-rose-700 text-white rounded-xl font-black text-[11px] shadow-xs hover:shadow transition-all flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                  title="이 시험지의 틀린 문제를 모아 즉시 보물회수(오답) 시험지를 생성합니다"
+                                >
+                                  <RotateCcw size={11} className={creatingWrongExamModal ? 'animate-spin' : ''} />
+                                  <span>💎 보물회수</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const st = students.find(s => s.id === selectedStudentFilterId);
+                                    if (st) {
+                                      setResetModalTargets([{ exam, student: st, submission: studentSub }]);
+                                    }
+                                  }}
+                                  className="px-2 py-1 bg-white hover:bg-rose-50 text-rose-600 border border-rose-200 rounded-xl font-black text-[11px] shadow-2xs transition-all flex items-center gap-1 cursor-pointer"
+                                  title="이 시험지의 제출 기록을 초기화하여 학생이 다시 풀 수 있게 합니다 (기존 기록은 히스토리 보존)"
+                                >
+                                  <RotateCcw size={11} />
+                                  <span>초기화</span>
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        }
+
+                        if (studentTempProg && (studentTempProg.answered_count || 0) > 0) {
+                          return (
+                            /* 🌟 [신규] 풀이 중 상태 노출! */
+                            <div className="bg-indigo-50/90 border border-indigo-200 rounded-2xl p-3 flex items-center justify-between text-xs shadow-2xs">
+                              <div className="flex items-center gap-2.5">
+                                <div className="w-8 h-8 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0 shadow-2xs">
+                                  <Edit3 size={15} className="animate-pulse" />
+                                </div>
+                                <div>
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="font-black text-indigo-950 text-xs">
+                                      풀이 중 ({studentTempProg.answered_count} / {exam.questions.length}문항)
+                                    </span>
+                                    <span className="relative flex h-2 w-2">
+                                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-indigo-400 opacity-75"></span>
+                                      <span className="relative inline-flex rounded-full h-2 w-2 bg-indigo-600"></span>
                                     </span>
                                   </div>
-                                );
-                              })()}
-                              {studentSub.submitted_at && (
-                                <span className="text-[10px] text-slate-400 font-medium block mt-0.5">
-                                  응시: {new Date(studentSub.submitted_at).toLocaleDateString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                                  <span className="text-[10px] text-indigo-600 font-medium block mt-0.5">
+                                    진행률: {Math.round(((studentTempProg.answered_count || 0) / (exam.questions.length || 1)) * 100)}%
+                                    {studentTempProg.updated_at && ` • 최근: ${new Date(studentTempProg.updated_at).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' })}`}
+                                  </span>
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {resetHistCount > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const st = students.find(s => s.id === selectedStudentFilterId);
+                                      handleOpenStudentDetail(st, null, exam);
+                                    }}
+                                    className="px-2 py-1.5 bg-white hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-xl font-black text-[10px] transition-all flex items-center gap-1 cursor-pointer"
+                                    title="초기화 전 응시 이력 상세 보기"
+                                  >
+                                    <History size={11} />
+                                    <span>이력 {resetHistCount}</span>
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const st = students.find(s => s.id === selectedStudentFilterId);
+                                    if (st) {
+                                      setLiveMonitoringStudent({ student: st, progress: studentTempProg });
+                                      setResultsModalExam(exam);
+                                    }
+                                  }}
+                                  className="px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-black text-[11px] shadow-xs hover:shadow transition-all flex items-center gap-1 cursor-pointer"
+                                  title="현재 실시간 풀이 답안 및 가채점 확인"
+                                >
+                                  <Eye size={12} />
+                                  <span>실시간 확인</span>
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        }
+
+                        return (
+                          <div className="bg-amber-50/80 border border-amber-200/80 rounded-2xl p-3 flex items-center justify-between gap-2 text-xs">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="text-base shrink-0">⏳</span>
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="font-black text-amber-900 leading-tight">미응시 (대기 중)</span>
+                                  {resetHistCount > 0 && latestResetHist && (
+                                    <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 border border-indigo-200 text-[10px] font-black">
+                                      재응시 대기 · 직전 {latestResetHist.score}점 ({resetHistCount}회 이력)
+                                    </span>
+                                  )}
+                                </div>
+                                <span className="text-[10px] text-amber-700 block truncate mt-0.5">
+                                  {resetHistCount > 0 && latestResetHist?.submitted_at
+                                    ? `직전 응시: ${new Date(latestResetHist.submitted_at).toLocaleDateString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}`
+                                    : '아직 시험을 시작하지 않았습니다'}
+                                </span>
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {resetHistCount > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const st = students.find(s => s.id === selectedStudentFilterId);
+                                    handleOpenStudentDetail(st, null, exam);
+                                  }}
+                                  className="px-2.5 py-1 bg-white hover:bg-indigo-50 border border-indigo-200 text-indigo-700 rounded-xl font-black text-[11px] shadow-2xs transition-all flex items-center gap-1 cursor-pointer"
+                                  title="초기화 전 제출일, 점수 및 틀린 문항 번호까지 상세 확인"
+                                >
+                                  <History size={11} />
+                                  <span>이력 상세보기</span>
+                                </button>
+                              )}
+                              {exam.remind_popup && (
+                                <span className="px-2 py-0.5 bg-amber-200 text-amber-900 font-black rounded-lg text-[10px]">
+                                  팝업 예약됨
                                 </span>
                               )}
                             </div>
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const st = students.find(s => s.id === selectedStudentFilterId);
-                                  handleOpenStudentDetail(st, studentSub, exam);
-                                }}
-                                className="px-2.5 py-1 bg-white border border-emerald-300 rounded-xl text-emerald-800 font-black text-[11px] hover:bg-emerald-100 shadow-2xs transition-all cursor-pointer"
-                              >
-                                상세 보기
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const st = students.find(s => s.id === selectedStudentFilterId);
-                                  handleCreateWrongExam(st, studentSub, exam);
-                                }}
-                                disabled={creatingWrongExamModal}
-                                className="px-2.5 py-1 bg-gradient-to-r from-amber-500 via-rose-500 to-rose-600 hover:from-amber-600 hover:to-rose-700 text-white rounded-xl font-black text-[11px] shadow-xs hover:shadow transition-all flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                                title="이 시험지의 틀린 문제를 모아 즉시 보물회수(오답) 시험지를 생성합니다"
-                              >
-                                <RotateCcw size={11} className={creatingWrongExamModal ? 'animate-spin' : ''} />
-                                <span>💎 보물회수</span>
-                              </button>
-                            </div>
                           </div>
-                        ) : studentTempProg && (studentTempProg.answered_count || 0) > 0 ? (
-                          /* 🌟 [신규] 풀이 중 상태 노출! */
-                          <div className="bg-indigo-50/90 border border-indigo-200 rounded-2xl p-3 flex items-center justify-between text-xs shadow-2xs">
-                            <div className="flex items-center gap-2.5">
-                              <div className="w-8 h-8 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0 shadow-2xs">
-                                <Edit3 size={15} className="animate-pulse" />
-                              </div>
-                              <div>
-                                <div className="flex items-center gap-1.5">
-                                  <span className="font-black text-indigo-950 text-xs">
-                                    풀이 중 ({studentTempProg.answered_count} / {exam.questions.length}문항)
-                                  </span>
-                                  <span className="relative flex h-2 w-2">
-                                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-indigo-400 opacity-75"></span>
-                                    <span className="relative inline-flex rounded-full h-2 w-2 bg-indigo-600"></span>
-                                  </span>
-                                </div>
-                                <span className="text-[10px] text-indigo-600 font-medium block mt-0.5">
-                                  진행률: {Math.round(((studentTempProg.answered_count || 0) / (exam.questions.length || 1)) * 100)}%
-                                  {studentTempProg.updated_at && ` • 최근: ${new Date(studentTempProg.updated_at).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' })}`}
-                                </span>
-                              </div>
-                            </div>
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const st = students.find(s => s.id === selectedStudentFilterId);
-                                  if (st) {
-                                    setLiveMonitoringStudent({ student: st, progress: studentTempProg });
-                                    setResultsModalExam(exam);
-                                  }
-                                }}
-                                className="px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-black text-[11px] shadow-xs hover:shadow transition-all flex items-center gap-1 cursor-pointer"
-                                title="현재 실시간 풀이 답안 및 가채점 확인"
-                              >
-                                <Eye size={12} />
-                                <span>실시간 확인</span>
-                              </button>
-                            </div>
-                          </div>
-                        ) : (
-                          <div className="bg-amber-50/80 border border-amber-200/80 rounded-2xl p-3 flex items-center justify-between text-xs">
-                            <div className="flex items-center gap-2">
-                              <span className="text-base">⏳</span>
-                              <div>
-                                <span className="font-black text-amber-900 block leading-tight">미응시 (대기 중)</span>
-                                <span className="text-[10px] text-amber-700">아직 시험을 시작하지 않았습니다</span>
-                              </div>
-                            </div>
-                            {exam.remind_popup && (
-                              <span className="px-2 py-0.5 bg-amber-200 text-amber-900 font-black rounded-lg text-[10px]">
-                                팝업 예약됨
-                              </span>
-                            )}
-                          </div>
-                        )
-                      ) : (
+                        );
+                      })() : (
                         /* 전체 학생 모드일 때: 배정 현황 박스 */
                         <div className="bg-slate-50 rounded-2xl p-3 flex items-center justify-between">
                           <div className="flex items-center gap-2">
@@ -4115,6 +4342,35 @@ export default function ExamManagerMain({ onNavigate }: { onNavigate?: (menu: st
                     <SlidersHorizontal size={14} />
                     <span>필터칩 일괄 관리</span>
                   </button>
+
+                  {/* 2-1. 학생 필터 모드일 때: 선택한 시험지 일괄 초기화 */}
+                  {selectedStudentFilterId !== 'ALL' && (() => {
+                    const targetSt = students.find((s) => s.id === selectedStudentFilterId);
+                    if (!targetSt) return null;
+                    const resettableTargets: ExamResetTarget[] = [];
+                    selectedExamIds.forEach((eid) => {
+                      const ex = exams.find((e) => e.id === eid);
+                      const sub = allSubmissions.find(
+                        (s) => s.exam_id === eid && s.student_id === selectedStudentFilterId
+                      );
+                      if (ex && sub) {
+                        resettableTargets.push({ exam: ex, student: targetSt, submission: sub });
+                      }
+                    });
+                    if (resettableTargets.length === 0) return null;
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => setResetModalTargets(resettableTargets)}
+                        disabled={isBatchOperating}
+                        className="px-3.5 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl text-xs font-black transition-all flex items-center gap-1.5 shadow-md shadow-amber-900/30 cursor-pointer disabled:opacity-50"
+                        title="선택한 시험지 중 이미 응시한 시험지들을 한꺼번에 초기화하여 다시 풀게 합니다"
+                      >
+                        <RotateCcw size={14} />
+                        <span>일괄 초기화 ({resettableTargets.length})</span>
+                      </button>
+                    );
+                  })()}
 
                   {/* 3. 일괄 삭제 */}
                   <button
@@ -6359,6 +6615,29 @@ export default function ExamManagerMain({ onNavigate }: { onNavigate?: (menu: st
                   <CheckSquare size={14} />
                   <span>선생 일괄 채점</span>
                 </button>
+                {selectedResultStudentIds.size > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const batchTargets: ExamResetTarget[] = [];
+                      selectedResultStudentIds.forEach((sid) => {
+                        const st = students.find((s) => s.id === sid);
+                        const sub = examSubmissions.find((s) => s.student_id === sid);
+                        if (st && sub && resultsModalExam) {
+                          batchTargets.push({ exam: resultsModalExam, student: st, submission: sub });
+                        }
+                      });
+                      if (batchTargets.length > 0) {
+                        setResetModalTargets(batchTargets);
+                      }
+                    }}
+                    className="px-3 py-1.5 bg-rose-500 hover:bg-rose-600 text-white text-xs font-black rounded-xl transition-all flex items-center gap-1.5 shadow-sm cursor-pointer active:scale-95"
+                    title="체크한 학생들의 이 시험지 제출 기록을 일괄 초기화합니다"
+                  >
+                    <RotateCcw size={13} />
+                    <span>선택 학생 일괄 초기화 ({selectedResultStudentIds.size})</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setPrintModalExam(resultsModalExam)}
@@ -6395,8 +6674,34 @@ export default function ExamManagerMain({ onNavigate }: { onNavigate?: (menu: st
             ) : (
               <div className="overflow-y-auto max-h-[400px] border border-slate-200 rounded-2xl scrollbar-thin">
                 <table className="w-full text-left text-xs">
-                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-bold sticky top-0">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-bold sticky top-0 z-10">
                     <tr>
+                      <th className="p-3 w-8 text-center">
+                        {(() => {
+                          const submittedIds = (resultsModalExam.assigned_student_ids || []).filter((sid) =>
+                            examSubmissions.some((s) => s.student_id === sid)
+                          );
+                          const allChecked =
+                            submittedIds.length > 0 &&
+                            submittedIds.every((sid) => selectedResultStudentIds.has(sid));
+                          return (
+                            <input
+                              type="checkbox"
+                              checked={allChecked}
+                              disabled={submittedIds.length === 0}
+                              onChange={() => {
+                                if (allChecked) {
+                                  setSelectedResultStudentIds(new Set());
+                                } else {
+                                  setSelectedResultStudentIds(new Set(submittedIds));
+                                }
+                              }}
+                              className="w-3.5 h-3.5 accent-rose-600 rounded cursor-pointer disabled:opacity-40"
+                              title="제출 완료된 학생 전체 선택 (일괄 초기화용)"
+                            />
+                          );
+                        })()}
+                      </th>
                       <th className="p-3">학생</th>
                       <th className="p-3">학년</th>
                       <th className="p-3">상태</th>
@@ -6410,10 +6715,38 @@ export default function ExamManagerMain({ onNavigate }: { onNavigate?: (menu: st
                       const st = students.find(s => s.id === studentId);
                       const sub = examSubmissions.find(s => s.student_id === studentId);
                       const tempProg = tempProgressMap[studentId];
+                      const rowResetArchive = examResetArchives.find(
+                        (a) => a.student_id === studentId && a.exam_id === resultsModalExam.id
+                      );
+                      const rowResetHistList = Array.isArray(rowResetArchive?.round_history)
+                        ? rowResetArchive.round_history
+                        : [];
+                      const rowResetCount = rowResetHistList.length;
+                      const latestRowReset = rowResetCount > 0 ? rowResetHistList[rowResetCount - 1] : null;
+                      const isRowChecked = selectedResultStudentIds.has(studentId);
                       return (
                         <tr key={studentId} className="hover:bg-slate-50/80">
+                          <td className="p-3 text-center">
+                            {sub ? (
+                              <input
+                                type="checkbox"
+                                checked={isRowChecked}
+                                onChange={() => {
+                                  setSelectedResultStudentIds((prev) => {
+                                    const next = new Set(prev);
+                                    if (next.has(studentId)) next.delete(studentId);
+                                    else next.add(studentId);
+                                    return next;
+                                  });
+                                }}
+                                className="w-3.5 h-3.5 accent-rose-600 rounded cursor-pointer"
+                              />
+                            ) : (
+                              <span className="text-slate-300">-</span>
+                            )}
+                          </td>
                           <td className="p-3">
-                            <div className="flex items-center gap-2">
+                            <div className="flex items-center gap-2 flex-wrap">
                               <button
                                 type="button"
                                 onClick={() => {
@@ -6425,7 +6758,7 @@ export default function ExamManagerMain({ onNavigate }: { onNavigate?: (menu: st
                                 <span>{st?.name || '미등록 학생'}</span>
                                 <BarChart3 size={11} className="text-slate-400 group-hover/name:text-indigo-600 transition-colors" />
                               </button>
-                              <div className="flex items-center gap-1.5 ml-1">
+                              <div className="flex items-center gap-1.5 ml-1 flex-wrap">
                                 <button
                                   type="button"
                                   onClick={() => {
@@ -6453,6 +6786,17 @@ export default function ExamManagerMain({ onNavigate }: { onNavigate?: (menu: st
                                     <span>현재상황 확인</span>
                                   </button>
                                 )}
+                                {!sub && rowResetCount > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenStudentDetail(st, null)}
+                                    className="px-2.5 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg text-[11px] font-bold transition-colors flex items-center gap-1 cursor-pointer"
+                                    title="초기화 전 응시 기록 및 틀린 문항 번호 상세 보기"
+                                  >
+                                    <History size={12} />
+                                    <span>이력 보기 ({rowResetCount})</span>
+                                  </button>
+                                )}
                                 {sub && (
                                   <>
                                     <button
@@ -6472,6 +6816,19 @@ export default function ExamManagerMain({ onNavigate }: { onNavigate?: (menu: st
                                       <RotateCcw size={12} className={creatingWrongExamModal ? 'animate-spin' : ''} />
                                       <span>{creatingWrongExamModal ? '생성 중...' : '오답 처리'}</span>
                                     </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        if (st && resultsModalExam) {
+                                          setResetModalTargets([{ exam: resultsModalExam, student: st, submission: sub }]);
+                                        }
+                                      }}
+                                      className="px-2.5 py-1 bg-white hover:bg-rose-50 text-rose-600 border border-rose-200 rounded-lg text-[11px] font-bold transition-colors flex items-center gap-1 cursor-pointer"
+                                      title="이 학생의 제출 기록만 초기화하여 다시 풀 수 있게 합니다"
+                                    >
+                                      <RotateCcw size={12} />
+                                      <span>초기화</span>
+                                    </button>
                                   </>
                                 )}
                               </div>
@@ -6480,13 +6837,29 @@ export default function ExamManagerMain({ onNavigate }: { onNavigate?: (menu: st
                           <td className="p-3 text-slate-500">{st?.grade || '-'}</td>
                           <td className="p-3">
                             {sub ? (
-                              <span className="px-2 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded text-[11px] font-bold">
-                                제출 완료
-                              </span>
+                              <div className="flex flex-col gap-0.5">
+                                <span className="px-2 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded text-[11px] font-bold w-fit">
+                                  제출 완료
+                                </span>
+                                {rowResetCount > 0 && (
+                                  <span className="text-[10px] font-bold text-indigo-600">
+                                    이전 이력 {rowResetCount}회
+                                  </span>
+                                )}
+                              </div>
                             ) : tempProg && tempProg.answered_count && tempProg.answered_count > 0 ? (
                               <span className="px-2 py-0.5 bg-indigo-50 text-indigo-700 border border-indigo-200 rounded text-[11px] font-bold">
                                 풀이 중 ({tempProg.answered_count}/{resultsModalExam.questions.length})
                               </span>
+                            ) : rowResetCount > 0 && latestRowReset ? (
+                              <div className="flex flex-col gap-0.5">
+                                <span className="px-2 py-0.5 bg-amber-50 text-amber-800 border border-amber-200 rounded text-[11px] font-bold w-fit">
+                                  재응시 대기
+                                </span>
+                                <span className="text-[10px] font-bold text-indigo-600">
+                                  직전 {latestRowReset.score}점 ({rowResetCount}회 이력)
+                                </span>
+                              </div>
                             ) : (
                               <span className="px-2 py-0.5 bg-slate-100 text-slate-500 rounded text-[11px] font-bold">
                                 미제출
@@ -6589,6 +6962,7 @@ export default function ExamManagerMain({ onNavigate }: { onNavigate?: (menu: st
           initialSubmission={detailStudent.submission}
           allExams={exams}
           allSubmissions={allSubmissions}
+          resetArchives={detailStudent.resetArchives}
           onClose={() => setDetailStudent(null)}
           onCreateWrongExam={(st, sub, ex, opts) =>
             handleCreateWrongExam(st, sub, ex || detailStudent.exam || resultsModalExam || undefined, opts)
@@ -6602,6 +6976,14 @@ export default function ExamManagerMain({ onNavigate }: { onNavigate?: (menu: st
           onPreviewQuestion={(q) => setPreviewQuestion(q)}
         />
       )}
+
+      {/* 5-1-1. 시험지 초기화(다시 풀기) 확인 모달 (단건 선택 바퀴 & 일괄 초기화 지원) */}
+      <ExamResetModal
+        isOpen={resetModalTargets.length > 0}
+        targets={resetModalTargets}
+        onClose={() => setResetModalTargets([])}
+        onSuccess={handleExamResetSuccess}
+      />
 
       {/* 5-2. 선생님용 해설 iframe 모달 */}
       {teacherSolutionModalDriveId && (

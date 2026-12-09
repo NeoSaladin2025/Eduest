@@ -593,9 +593,17 @@ export async function DELETE(req: NextRequest) {
       }
     }
 
-    // 5. 연동된 제출 기록이 있다면 DB에서 정리 삭제
+    // 5. 연동된 제출 기록 및 임시 진행 상태가 있다면 DB에서 정리 삭제
     if (relatedSubmissions.length > 0) {
       await deleteSubmissionsByExamIdDb(examId);
+    } else {
+      // 초기화 이력만 남아있을 수도 있으므로 함께 정리
+      await deleteSubmissionsByExamIdDb(examId);
+    }
+    try {
+      await supabase.from("student_temp_progress").delete().eq("exam_id", examId);
+    } catch (tempDelErr) {
+      console.warn("Failed to delete student_temp_progress for deleted exam:", tempDelErr);
     }
 
     return NextResponse.json({
