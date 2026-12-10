@@ -411,7 +411,17 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
     isViewingResult?: boolean;
     examId?: string;
     examTitle?: string;
+    bundleTitle?: string;
     round?: number;
+    totalRounds?: number;
+    isTreasure?: boolean;
+    isInstallment?: boolean;
+    setIndex?: number | null;
+    totalSets?: number | null;
+    setRound?: number | null;
+    setTotalRounds?: number | null;
+    score?: number;
+    correctCount?: number;
     questionIdx?: number;
     totalQuestions?: number;
     isLockdownActive?: boolean;
@@ -435,9 +445,23 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
         };
       }
       if (testActivity.isViewingResult) {
+        const hasInstallmentCoords =
+          testActivity.isInstallment &&
+          typeof testActivity.setIndex === 'number' &&
+          typeof testActivity.setRound === 'number';
+        const hasMultiRound =
+          Boolean(testActivity.isTreasure) ||
+          (typeof testActivity.totalRounds === 'number' && testActivity.totalRounds > 1) ||
+          (typeof testActivity.round === 'number' && testActivity.round > 1);
+        const resultPrefix = hasInstallmentCoords
+          ? `${testActivity.setIndex! + 1}묶음 ${testActivity.setRound}바퀴 `
+          : hasMultiRound && testActivity.round
+          ? `${testActivity.round}회차 `
+          : '';
+        const examLabel = `${testActivity.bundleTitle ? `[${testActivity.bundleTitle}] ` : ''}${testActivity.examTitle || '결과 열람'}`;
         return {
-          title: `시험(Test) > 채점 결과 확인 중`,
-          subDetail: testActivity.examTitle || '결과 열람',
+          title: `시험(Test) > ${resultPrefix}채점 결과 확인 중`,
+          subDetail: examLabel,
         };
       }
       return {
@@ -527,6 +551,7 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
       const curStudent = studentMetaRef.current || student;
       const currentIsAway = overrideAway !== undefined ? overrideAway : isAwayRef.current;
       const isTakingNow = curMode === 'test' && Boolean(curTestAct?.isTaking);
+      const isViewingResultNow = curMode === 'test' && Boolean(curTestAct?.isViewingResult);
       const locKey = `${curMode}|${curLoc.title}|${curLoc.subDetail || ''}`;
       if (lastLocationKeyRef.current !== locKey) {
         lastLocationKeyRef.current = locKey;
@@ -538,7 +563,21 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
         student_grade: curStudent.grade,
         mode: curMode,
         is_taking_test: isTakingNow,
+        is_viewing_result: isViewingResultNow,
         exam_id: isTakingNow ? curTestAct?.examId : undefined,
+        exam_title: isTakingNow || isViewingResultNow ? curTestAct?.examTitle : undefined,
+        bundle_title: isTakingNow || isViewingResultNow ? curTestAct?.bundleTitle : undefined,
+        round: isTakingNow || isViewingResultNow ? curTestAct?.round : undefined,
+        total_rounds: isViewingResultNow ? curTestAct?.totalRounds : undefined,
+        is_treasure: isViewingResultNow ? curTestAct?.isTreasure : undefined,
+        is_installment: isTakingNow || isViewingResultNow ? curTestAct?.isInstallment : undefined,
+        set_index: isTakingNow || isViewingResultNow ? curTestAct?.setIndex : undefined,
+        total_sets: isTakingNow || isViewingResultNow ? curTestAct?.totalSets : undefined,
+        set_round: isTakingNow || isViewingResultNow ? curTestAct?.setRound : undefined,
+        set_total_rounds: isTakingNow || isViewingResultNow ? curTestAct?.setTotalRounds : undefined,
+        result_score: isViewingResultNow ? curTestAct?.score : undefined,
+        result_correct_count: isViewingResultNow ? curTestAct?.correctCount : undefined,
+        result_total_questions: isViewingResultNow ? curTestAct?.totalQuestions : undefined,
         location_title: curLoc.title,
         sub_detail: curLoc.subDetail,
         is_away: currentIsAway,
@@ -852,7 +891,25 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
     if (student?.id && isMonitored) {
       sendActivityBroadcast(true);
     }
-  }, [student?.id, isMonitored, mode, testActivity.isTaking, testActivity.isViewingResult, testActivity.examTitle, testActivity.round, sendActivityBroadcast]);
+  }, [
+    student?.id,
+    isMonitored,
+    mode,
+    testActivity.isTaking,
+    testActivity.isViewingResult,
+    testActivity.examTitle,
+    testActivity.bundleTitle,
+    testActivity.round,
+    testActivity.totalRounds,
+    testActivity.isTreasure,
+    testActivity.isInstallment,
+    testActivity.setIndex,
+    testActivity.totalSets,
+    testActivity.setRound,
+    testActivity.setTotalRounds,
+    testActivity.score,
+    sendActivityBroadcast,
+  ]);
 
   // 위치/세부문항 변경 시 1.5초 디바운스 트리거 (감시 대상자 & mode !== 'test' 한정)
   useEffect(() => {

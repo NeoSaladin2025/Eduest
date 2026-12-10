@@ -68,6 +68,13 @@ export interface StudentActivity {
   set_total_rounds?: number | null;
   is_recall_question?: boolean;
   recall_origin_set?: number | null;
+  is_taking_test?: boolean;
+  is_viewing_result?: boolean;
+  total_rounds?: number | null;
+  is_treasure?: boolean;
+  result_score?: number;
+  result_correct_count?: number;
+  result_total_questions?: number;
   test_status?: string;
   test_remaining_sec?: number;
   duration_min?: number;
@@ -600,17 +607,27 @@ ${logDetails}${logs.length > 5 ? `\n  ...외 ${logs.length - 5}건 추가 이탈
                   : (pState.test_remaining_sec !== undefined ? pState.test_remaining_sec : s.test_remaining_sec),
                 duration_min: pState.duration_min !== undefined ? pState.duration_min : (s.test_duration_min !== undefined ? s.test_duration_min : pState.test_duration_min),
                 test_duration_min: pState.test_duration_min !== undefined ? pState.test_duration_min : s.test_duration_min,
+                is_viewing_result: undefined,
+                result_score: undefined,
+                result_correct_count: undefined,
+                result_total_questions: undefined,
                 entered_at: prevEntry?.entered_at || latestDbMs || Date.now(),
                 updated_at: keepPrevFresh ? prevEntry.updated_at : (latestDbIso || new Date().toISOString()),
               };
             } else {
-              // 🌟 [치명적 결함 해결!] 시험이 종료된 학생(FINISHED 또는 IDLE)은 기존의 'mode: test' 상태를 즉각 해제하여 카드 정화!
+              // 🌟 [치명적 결함 해결!] 시험이 종료된 학생(FINISHED 또는 IDLE)은 기존의 'mode: test' (응시 중) 상태를 즉각 해제하여 카드 정화!
+              // 단, 이미 채점 결과 화면(is_viewing_result)을 보고 있는 경우는 덮어쓰지 않음!
               const sUpdatedMs = s.updated_at ? new Date(s.updated_at).getTime() : 0;
               const prevEntry = next[s.id];
               const existingUpdatedMs = prevEntry?.updated_at ? new Date(prevEntry.updated_at).getTime() : 0;
               const isRecentFinished = s.test_status === 'FINISHED' && sUpdatedMs > 0 && Date.now() - sUpdatedMs <= STALE_ACTIVITY_MS;
+              const prevWasActiveTest = Boolean(
+                prevEntry &&
+                  !prevEntry.is_viewing_result &&
+                  (prevEntry.test_status === 'TESTING' || prevEntry.test_status === 'AWAY' || prevEntry.exam_id)
+              );
 
-              if (prevEntry?.mode === 'test' && existingUpdatedMs <= sUpdatedMs + 5000) {
+              if (prevWasActiveTest && existingUpdatedMs <= sUpdatedMs + 5000) {
                 next[s.id] = {
                   ...(prevEntry || {}),
                   student_id: s.id,
@@ -722,23 +739,30 @@ ${logDetails}${logs.length > 5 ? `\n  ...외 ${logs.length - 5}건 추가 이탈
             const existing = prev[p.student_id];
             const isNonTakingTestBrowse = p.mode === 'test' && (p as any).is_taking_test === false;
             if (p.mode !== 'test' || isNonTakingTestBrowse) {
+              const isViewingResult = p.mode === 'test' && Boolean(p.is_viewing_result);
               return {
                 ...prev,
                 [p.student_id]: {
                   ...(existing || {}),
                   ...p,
                   exam_id: undefined,
-                  exam_title: undefined,
-                  bundle_title: undefined,
-                  round: undefined,
+                  exam_title: isViewingResult ? p.exam_title : undefined,
+                  bundle_title: isViewingResult ? p.bundle_title : undefined,
+                  round: isViewingResult ? p.round : undefined,
+                  total_rounds: isViewingResult ? p.total_rounds : undefined,
+                  is_treasure: isViewingResult ? p.is_treasure : undefined,
+                  is_viewing_result: isViewingResult ? true : undefined,
+                  result_score: isViewingResult ? p.result_score : undefined,
+                  result_correct_count: isViewingResult ? p.result_correct_count : undefined,
+                  result_total_questions: isViewingResult ? p.result_total_questions : undefined,
                   question_idx: undefined,
                   total_questions: undefined,
                   current_question_number: undefined,
-                  is_installment: undefined,
-                  set_index: undefined,
-                  total_sets: undefined,
-                  set_round: undefined,
-                  set_total_rounds: undefined,
+                  is_installment: isViewingResult ? p.is_installment : undefined,
+                  set_index: isViewingResult ? p.set_index : undefined,
+                  total_sets: isViewingResult ? p.total_sets : undefined,
+                  set_round: isViewingResult ? p.set_round : undefined,
+                  set_total_rounds: isViewingResult ? p.set_total_rounds : undefined,
                   is_recall_question: undefined,
                   recall_origin_set: undefined,
                   test_remaining_sec: undefined,
@@ -807,6 +831,12 @@ ${logDetails}${logs.length > 5 ? `\n  ...외 ${logs.length - 5}건 추가 이탈
                 is_recall_question: undefined,
                 recall_origin_set: undefined,
                 test_remaining_sec: undefined,
+                is_viewing_result: undefined,
+                total_rounds: undefined,
+                is_treasure: undefined,
+                result_score: undefined,
+                result_correct_count: undefined,
+                result_total_questions: undefined,
                 test_status: p.test_status,
                 entered_at: prev[p.student_id]?.entered_at || Date.now(),
                 updated_at: p.updated_at || new Date().toISOString(),
@@ -865,6 +895,12 @@ ${logDetails}${logs.length > 5 ? `\n  ...외 ${logs.length - 5}건 추가 이탈
                 test_remaining_sec: p.test_remaining_sec,
                 duration_min: p.duration_min !== undefined ? p.duration_min : p.test_duration_min,
                 test_duration_min: p.test_duration_min,
+                is_viewing_result: undefined,
+                total_rounds: undefined,
+                is_treasure: undefined,
+                result_score: undefined,
+                result_correct_count: undefined,
+                result_total_questions: undefined,
                 updated_at: p.updated_at || new Date().toISOString(),
               },
             };
@@ -957,7 +993,10 @@ ${logDetails}${logs.length > 5 ? `\n  ...외 ${logs.length - 5}건 추가 이탈
           setLiveMap((prev) => {
             const existing = prev[student.id];
             if (!existing) return prev;
-            if (existing.mode === 'test') {
+            const wasActiveTest =
+              !existing.is_viewing_result &&
+              (existing.test_status === 'TESTING' || existing.test_status === 'AWAY' || Boolean(existing.exam_id));
+            if (wasActiveTest) {
               return {
                 ...prev,
                 [student.id]: {
@@ -1943,9 +1982,32 @@ ${logDetails}${logs.length > 5 ? `\n  ...외 ${logs.length - 5}건 추가 이탈
                                 : act?.mode === 'homework'
                                 ? '숙제'
                                 : act?.mode === 'test'
-                                ? '자율 시험(무제한)'
+                                ? act?.is_viewing_result
+                                  ? '채점 결과 열람'
+                                  : '자율 시험(무제한)'
                                 : '대시보드'}
                             </span>
+                          )}
+                          {!isUnlimited && act?.mode === 'test' && act?.is_viewing_result && (
+                            <>
+                              {act?.is_installment && typeof act.set_index === 'number' && typeof act.set_round === 'number' ? (
+                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-200 font-black">
+                                  🧩 {act.set_index + 1}{act.total_sets ? `/${act.total_sets}` : ''}묶음 · {act.set_round}{act.set_total_rounds ? `/${act.set_total_rounds}` : ''}바퀴
+                                </span>
+                              ) : (act?.is_treasure || (act?.total_rounds && act.total_rounds > 1) || (act?.round && act.round > 1)) ? (
+                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-200 font-black">
+                                  💎 {act.round || 1}{act.total_rounds ? `/${act.total_rounds}` : ''}회차
+                                </span>
+                              ) : null}
+                              {typeof act?.result_score === 'number' && (
+                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200 font-black">
+                                  {act.result_score}점
+                                  {typeof act.result_correct_count === 'number' && typeof act.result_total_questions === 'number'
+                                    ? ` (${act.result_correct_count}/${act.result_total_questions})`
+                                    : ''}
+                                </span>
+                              )}
+                            </>
                           )}
                           {act?.sub_detail && !isUnlimited && (
                             <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-bold">

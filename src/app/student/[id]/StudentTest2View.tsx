@@ -81,7 +81,17 @@ interface StudentTest2ViewProps {
     isViewingResult?: boolean;
     examId?: string;
     examTitle?: string;
+    bundleTitle?: string;
     round?: number;
+    totalRounds?: number;
+    isTreasure?: boolean;
+    isInstallment?: boolean;
+    setIndex?: number | null;
+    totalSets?: number | null;
+    setRound?: number | null;
+    setTotalRounds?: number | null;
+    score?: number;
+    correctCount?: number;
     questionIdx?: number;
     totalQuestions?: number;
     isLockdownActive?: boolean;
@@ -1367,11 +1377,45 @@ export default function StudentTest2View({
         pauseAndExitToMenu,
       });
     } else if (viewMode === 'result' && currentExam) {
+      const tConfig = (currentExam as any).treasure_config;
+      const instCfg = tConfig?.installment;
+      const isInst = Boolean(instCfg?.enabled && Array.isArray(instCfg.sets) && instCfg.sets.length > 0);
+      let resolvedSetIdx = isInst ? (currentSetIndex ?? activeInstallmentMetaRef.current.setIndex ?? null) : null;
+      let resolvedSetRound = isInst ? (currentSetRound ?? activeInstallmentMetaRef.current.setRound ?? null) : null;
+      if (isInst && (resolvedSetIdx === null || resolvedSetRound === null)) {
+        const coords = resolveInstallmentCoordsFromGlobalRound(instCfg.sets, Math.max(1, currentRound || 1));
+        resolvedSetIdx = coords.setIndex;
+        resolvedSetRound = coords.setRound;
+      }
+      const resolvedTotalSets = isInst && instCfg ? instCfg.sets.length : null;
+      const resolvedSetTotalRounds =
+        isInst && instCfg && resolvedSetIdx !== null ? (instCfg.sets[resolvedSetIdx]?.rounds ?? null) : null;
+      const isTreasure = Boolean(
+        (currentExam as any).is_treasure_hunt ||
+          tConfig?.enabled ||
+          currentExam.title?.includes('보물회수')
+      );
+      const totalRounds = isInst
+        ? instCfg.sets.reduce((acc: number, s: any) => acc + Math.max(1, Number(s?.rounds) || 1), 0)
+        : (tConfig?.total_rounds || tConfig?.repeat_rounds || undefined);
+
       onTestActivityChange?.({
         isTaking: false,
         isViewingResult: true,
         examId: currentExam.id,
         examTitle: currentExam.title,
+        bundleTitle: currentBundle?.title || undefined,
+        round: currentRound,
+        totalRounds,
+        isTreasure,
+        isInstallment: isInst,
+        setIndex: resolvedSetIdx,
+        totalSets: resolvedTotalSets,
+        setRound: resolvedSetRound,
+        setTotalRounds: resolvedSetTotalRounds,
+        score: submissionResult?.score,
+        correctCount: submissionResult?.correct_count,
+        totalQuestions: submissionResult?.total_questions ?? currentExam.questions?.length,
       });
     } else {
       onTestActivityChange?.({
@@ -1379,7 +1423,21 @@ export default function StudentTest2View({
         isViewingResult: false,
       });
     }
-  }, [viewMode, currentExam, currentRound, currentQuestionIndex, isLockdownActive, saveProgressToDb, handleSafeExitExam, pauseAndExitToMenu, onTestActivityChange]);
+  }, [
+    viewMode,
+    currentExam,
+    currentBundle,
+    currentRound,
+    currentSetIndex,
+    currentSetRound,
+    submissionResult,
+    currentQuestionIndex,
+    isLockdownActive,
+    saveProgressToDb,
+    handleSafeExitExam,
+    pauseAndExitToMenu,
+    onTestActivityChange,
+  ]);
 
   // ⌨️ [단축키 M / Esc] 우측 슬라이드 드로어 키보드 단축키
   useEffect(() => {
