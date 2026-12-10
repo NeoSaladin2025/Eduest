@@ -451,6 +451,7 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
           typeof testActivity.setRound === 'number';
         const hasMultiRound =
           Boolean(testActivity.isTreasure) ||
+          Boolean(testActivity.bundleTitle) ||
           (typeof testActivity.totalRounds === 'number' && testActivity.totalRounds > 1) ||
           (typeof testActivity.round === 'number' && testActivity.round > 1);
         const resultPrefix = hasInstallmentCoords

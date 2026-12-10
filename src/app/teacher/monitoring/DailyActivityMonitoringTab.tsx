@@ -40,7 +40,11 @@ import { StudentAwayLog } from '@/app/api/monitoring/away-logs/route';
 import LiveExamMonitoringModal from '@/app/teacher/exammgr/LiveExamMonitoringModal';
 import DirectAlertModal from './DirectAlertModal';
 import { DirectAlertPayload } from '@/lib/directAlertTypes';
-import { enrichInstallmentProctorMeta, ensureExamCacheForProctorStates } from '@/app/teacher/exammgr/treasureTypes';
+import {
+  enrichInstallmentProctorMeta,
+  ensureExamCacheForProctorStates,
+  resolveInstallmentCoordsFromGlobalRound,
+} from '@/app/teacher/exammgr/treasureTypes';
 
 export interface StudentActivity {
   student_id: string;
@@ -284,6 +288,153 @@ export default function DailyActivityMonitoringTab({
   // 실시간 활동 맵 (student_id -> StudentActivity)
   const [liveMap, setLiveMap] = useState<Record<string, StudentActivity>>({});
   const prevAwayMapRef = useRef<Record<string, boolean>>({});
+  const legacyResultCacheRef = useRef<
+    Record<string, { key: string; fetchedAt: number; patch?: Partial<StudentActivity> }>
+  >({});
+  const legacyResultInFlightRef = useRef<Set<string>>(new Set());
+
+  const enrichLegacyResultView = useCallback(
+    (studentId: string, subDetail: string, enteredAt: number) => {
+      const cacheKey = `${studentId}|${subDetail}|${enteredAt}`;
+      const cached = legacyResultCacheRef.current[studentId];
+      if (cached && cached.key === cacheKey && Date.now() - cached.fetchedAt < 60000) {
+        return;
+      }
+      if (legacyResultInFlightRef.current.has(cacheKey)) return;
+      legacyResultInFlightRef.current.add(cacheKey);
+
+      fetch(`/api/test2/student-exams?studentId=${encodeURIComponent(studentId)}`)
+        .then((r) => r.json())
+        .then((res) => {
+          if (!res?.success || !Array.isArray(res.exams)) return;
+          const rawSub = subDetail.trim();
+          const strippedSub = rawSub.replace(/^\[[^\]]+\]\s*/, '').trim();
+          const candidates = res.exams.filter(
+            (e: any) =>
+              e?.title === rawSub ||
+              (e?.title && rawSub.endsWith(e.title)) ||
+              (strippedSub && e?.title === strippedSub)
+          );
+          if (candidates.length === 0) {
+            legacyResultCacheRef.current[studentId] = { key: cacheKey, fetchedAt: Date.now() };
+            return;
+          }
+          candidates.sort((a: any, b: any) => {
+            const aSub = a?.is_submitted && a?.submission ? 1 : 0;
+            const bSub = b?.is_submitted && b?.submission ? 1 : 0;
+            if (aSub !== bSub) return bSub - aSub;
+            const aMs = a?.submission?.submitted_at ? new Date(a.submission.submitted_at).getTime() : 0;
+            const bMs = b?.submission?.submitted_at ? new Date(b.submission.submitted_at).getTime() : 0;
+            return bMs - aMs;
+          });
+          const matched = candidates[0];
+          const sub = matched?.submission;
+          const roundHist: any[] = Array.isArray(sub?.round_history) ? sub.round_history : [];
+          const latestHist =
+            roundHist.length > 0
+              ? [...roundHist].sort(
+                  (a, b) =>
+                    new Date(b?.submitted_at || 0).getTime() - new Date(a?.submitted_at || 0).getTime()
+                )[0]
+              : null;
+
+          const tConfig = matched?.treasure_config;
+          const instCfg = tConfig?.installment;
+          const isInst = Boolean(
+            instCfg?.enabled && Array.isArray(instCfg.sets) && instCfg.sets.length > 0
+          );
+          const isTreasure = Boolean(
+            matched?.is_treasure_hunt || tConfig?.enabled || matched?.title?.includes('보물')
+          );
+
+          let patch: Partial<StudentActivity>;
+          if (isInst) {
+            let setIdx: number;
+            let setRound: number;
+            if (
+              latestHist &&
+              typeof latestHist.set_index === 'number' &&
+              typeof latestHist.set_round === 'number'
+            ) {
+              setIdx = latestHist.set_index;
+              setRound = latestHist.set_round;
+            } else {
+              const coords = resolveInstallmentCoordsFromGlobalRound(
+                instCfg.sets,
+                Math.max(1, Number(sub?.current_round) || 1)
+              );
+              setIdx = coords.setIndex;
+              setRound = coords.setRound;
+            }
+            const totalSets = instCfg.sets.length;
+            const setTotalRounds = instCfg.sets[setIdx]?.rounds ?? null;
+            const totalRounds = instCfg.sets.reduce(
+              (acc: number, s: any) => acc + Math.max(1, Number(s?.rounds) || 1),
+              0
+            );
+            patch = {
+              is_viewing_result: true,
+              exam_title: matched.title,
+              is_treasure: isTreasure,
+              is_installment: true,
+              set_index: setIdx,
+              total_sets: totalSets,
+              set_round: setRound,
+              set_total_rounds: setTotalRounds,
+              round: latestHist?.round ?? sub?.current_round ?? 1,
+              total_rounds: totalRounds,
+              result_score: latestHist?.score ?? sub?.score,
+              result_correct_count: latestHist?.correct_count ?? sub?.correct_count,
+              result_total_questions: latestHist?.total_questions ?? sub?.total_questions,
+              location_title: `시험(Test) > ${setIdx + 1}묶음 ${setRound}바퀴 채점 결과 확인 중`,
+            };
+          } else {
+            const totalRounds = tConfig?.total_rounds || tConfig?.repeat_rounds || undefined;
+            const round = latestHist?.round ?? sub?.completed_rounds ?? sub?.current_round ?? 1;
+            const hasMultiRound = Boolean(
+              isTreasure || (typeof totalRounds === 'number' && totalRounds > 1) || round > 1
+            );
+            patch = {
+              is_viewing_result: true,
+              exam_title: matched.title,
+              is_treasure: isTreasure,
+              is_installment: false,
+              round,
+              total_rounds: totalRounds,
+              result_score: latestHist?.score ?? sub?.score,
+              result_correct_count: latestHist?.correct_count ?? sub?.correct_count,
+              result_total_questions: latestHist?.total_questions ?? sub?.total_questions,
+              location_title: `시험(Test) > ${hasMultiRound ? `${round}회차 ` : ''}채점 결과 확인 중`,
+            };
+          }
+
+          legacyResultCacheRef.current[studentId] = {
+            key: cacheKey,
+            fetchedAt: Date.now(),
+            patch,
+          };
+
+          setLiveMap((prev) => {
+            const cur = prev[studentId];
+            if (!cur || cur.mode !== 'test' || cur.exam_id || cur.sub_detail !== subDetail) {
+              return prev;
+            }
+            return {
+              ...prev,
+              [studentId]: {
+                ...cur,
+                ...patch,
+              },
+            };
+          });
+        })
+        .catch(() => {})
+        .finally(() => {
+          legacyResultInFlightRef.current.delete(cacheKey);
+        });
+    },
+    []
+  );
 
   // 🚨 [신규] 자리 이탈(딴짓) 히스토리 로그 상태 및 모달
   const [awayLogs, setAwayLogs] = useState<StudentAwayLog[]>([]);
@@ -727,34 +878,66 @@ ${logDetails}${logs.length > 5 ? `\n  ...외 ${logs.length - 5}건 추가 이탈
           }
           prevAwayMapRef.current[p.student_id] = p.is_away;
 
+          const isLegacyResultView =
+            p.mode === 'test' &&
+            (p as any).is_taking_test === false &&
+            !p.is_viewing_result &&
+            typeof p.location_title === 'string' &&
+            p.location_title.includes('채점 결과 확인 중') &&
+            Boolean(p.sub_detail);
+
+          if (isLegacyResultView && p.sub_detail) {
+            enrichLegacyResultView(p.student_id, p.sub_detail, p.entered_at || 0);
+          }
+
           setLiveMap((prev) => {
             const existing = prev[p.student_id];
             const isNonTakingTestBrowse = p.mode === 'test' && (p as any).is_taking_test === false;
             if (p.mode !== 'test' || isNonTakingTestBrowse) {
-              const isViewingResult = p.mode === 'test' && Boolean(p.is_viewing_result);
+              const cacheKey = `${p.student_id}|${p.sub_detail || ''}|${p.entered_at || 0}`;
+              const cachedEntry = legacyResultCacheRef.current[p.student_id];
+              const cachedPatch =
+                isLegacyResultView && cachedEntry?.key === cacheKey ? cachedEntry.patch : undefined;
+              const existingPatch =
+                isLegacyResultView &&
+                existing?.is_viewing_result &&
+                existing?.sub_detail === p.sub_detail
+                  ? existing
+                  : undefined;
+              const legacySource = cachedPatch || existingPatch;
+              const isViewingResult =
+                (p.mode === 'test' && Boolean(p.is_viewing_result)) || Boolean(legacySource?.is_viewing_result);
+
               return {
                 ...prev,
                 [p.student_id]: {
                   ...(existing || {}),
                   ...p,
+                  ...(legacySource || {}),
                   exam_id: undefined,
-                  exam_title: isViewingResult ? p.exam_title : undefined,
-                  bundle_title: isViewingResult ? p.bundle_title : undefined,
-                  round: isViewingResult ? p.round : undefined,
-                  total_rounds: isViewingResult ? p.total_rounds : undefined,
-                  is_treasure: isViewingResult ? p.is_treasure : undefined,
+                  exam_title: isViewingResult ? (p.exam_title ?? legacySource?.exam_title) : undefined,
+                  bundle_title: isViewingResult ? (p.bundle_title ?? legacySource?.bundle_title) : undefined,
+                  round: isViewingResult ? (p.round ?? legacySource?.round) : undefined,
+                  total_rounds: isViewingResult ? (p.total_rounds ?? legacySource?.total_rounds) : undefined,
+                  is_treasure: isViewingResult ? (p.is_treasure ?? legacySource?.is_treasure) : undefined,
                   is_viewing_result: isViewingResult ? true : undefined,
-                  result_score: isViewingResult ? p.result_score : undefined,
-                  result_correct_count: isViewingResult ? p.result_correct_count : undefined,
-                  result_total_questions: isViewingResult ? p.result_total_questions : undefined,
+                  result_score: isViewingResult ? (p.result_score ?? legacySource?.result_score) : undefined,
+                  result_correct_count: isViewingResult
+                    ? (p.result_correct_count ?? legacySource?.result_correct_count)
+                    : undefined,
+                  result_total_questions: isViewingResult
+                    ? (p.result_total_questions ?? legacySource?.result_total_questions)
+                    : undefined,
                   question_idx: undefined,
                   total_questions: undefined,
                   current_question_number: undefined,
-                  is_installment: isViewingResult ? p.is_installment : undefined,
-                  set_index: isViewingResult ? p.set_index : undefined,
-                  total_sets: isViewingResult ? p.total_sets : undefined,
-                  set_round: isViewingResult ? p.set_round : undefined,
-                  set_total_rounds: isViewingResult ? p.set_total_rounds : undefined,
+                  is_installment: isViewingResult ? (p.is_installment ?? legacySource?.is_installment) : undefined,
+                  set_index: isViewingResult ? (p.set_index ?? legacySource?.set_index) : undefined,
+                  total_sets: isViewingResult ? (p.total_sets ?? legacySource?.total_sets) : undefined,
+                  set_round: isViewingResult ? (p.set_round ?? legacySource?.set_round) : undefined,
+                  set_total_rounds: isViewingResult
+                    ? (p.set_total_rounds ?? legacySource?.set_total_rounds)
+                    : undefined,
                   is_recall_question: undefined,
                   recall_origin_set: undefined,
                   test_remaining_sec: undefined,
@@ -798,6 +981,7 @@ ${logDetails}${logs.length > 5 ? `\n  ...외 ${logs.length - 5}건 추가 이탈
 
           if (p.test_status === 'FINISHED' || p.test_status === 'PAUSED') {
             prevAwayMapRef.current[p.student_id] = false;
+            delete legacyResultCacheRef.current[p.student_id];
             setLiveMap((prev) => ({
               ...prev,
               [p.student_id]: {

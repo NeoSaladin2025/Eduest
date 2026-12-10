@@ -1406,7 +1406,7 @@ export default function StudentTest2View({
       const isTreasure = Boolean(
         (currentExam as any).is_treasure_hunt ||
           tConfig?.enabled ||
-          currentExam.title?.includes('보물회수')
+          currentExam.title?.includes('보물')
       );
       const totalRounds = isInst
         ? instCfg.sets.reduce((acc: number, s: any) => acc + Math.max(1, Number(s?.rounds) || 1), 0)
