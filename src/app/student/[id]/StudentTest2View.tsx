@@ -1360,10 +1360,23 @@ export default function StudentTest2View({
     }
   }, [broadcastProctorStatus, saveProgressToDb]);
 
-  // 🌟 [부모 대시보드 연동] 현재 시험 응시 상태 변경 시 부모 컴포넌트에 즉시 전파하여 '응시 대기' 오분류 원천 차단
+  const saveProgressToDbRefForActivity = useRef(saveProgressToDb);
+  saveProgressToDbRefForActivity.current = saveProgressToDb;
+  const handleSafeExitExamRef = useRef(handleSafeExitExam);
+  handleSafeExitExamRef.current = handleSafeExitExam;
+  const pauseAndExitToMenuRef = useRef(pauseAndExitToMenu);
+  pauseAndExitToMenuRef.current = pauseAndExitToMenu;
+  const onTestActivityChangeRef = useRef(onTestActivityChange);
+  onTestActivityChangeRef.current = onTestActivityChange;
+
+  const stableSaveProgressToDb = useCallback(() => saveProgressToDbRefForActivity.current(), []);
+  const stableExitToExamList = useCallback(() => handleSafeExitExamRef.current(), []);
+  const stablePauseAndExitToMenu = useCallback(() => pauseAndExitToMenuRef.current(), []);
+
+  // 🌟 [부모 대시보드 연동] 현재 시험 응시 상태 변경 시 부모 컴포넌트에 즉시 전파 (timeLeft 1초마다 불필요한 재전파 방지)
   useEffect(() => {
     if (viewMode === 'taking' && currentExam) {
-      onTestActivityChange?.({
+      onTestActivityChangeRef.current?.({
         isTaking: true,
         isViewingResult: false,
         examId: currentExam.id,
@@ -1372,9 +1385,9 @@ export default function StudentTest2View({
         questionIdx: currentQuestionIndex + 1,
         totalQuestions: currentExam.questions ? currentExam.questions.length : 0,
         isLockdownActive,
-        saveProgressToDb,
-        exitToExamList: handleSafeExitExam,
-        pauseAndExitToMenu,
+        saveProgressToDb: stableSaveProgressToDb,
+        exitToExamList: stableExitToExamList,
+        pauseAndExitToMenu: stablePauseAndExitToMenu,
       });
     } else if (viewMode === 'result' && currentExam) {
       const tConfig = (currentExam as any).treasure_config;
@@ -1399,7 +1412,7 @@ export default function StudentTest2View({
         ? instCfg.sets.reduce((acc: number, s: any) => acc + Math.max(1, Number(s?.rounds) || 1), 0)
         : (tConfig?.total_rounds || tConfig?.repeat_rounds || undefined);
 
-      onTestActivityChange?.({
+      onTestActivityChangeRef.current?.({
         isTaking: false,
         isViewingResult: true,
         examId: currentExam.id,
@@ -1418,7 +1431,7 @@ export default function StudentTest2View({
         totalQuestions: submissionResult?.total_questions ?? currentExam.questions?.length,
       });
     } else {
-      onTestActivityChange?.({
+      onTestActivityChangeRef.current?.({
         isTaking: false,
         isViewingResult: false,
       });
@@ -1433,10 +1446,9 @@ export default function StudentTest2View({
     submissionResult,
     currentQuestionIndex,
     isLockdownActive,
-    saveProgressToDb,
-    handleSafeExitExam,
-    pauseAndExitToMenu,
-    onTestActivityChange,
+    stableSaveProgressToDb,
+    stableExitToExamList,
+    stablePauseAndExitToMenu,
   ]);
 
   // ⌨️ [단축키 M / Esc] 우측 슬라이드 드로어 키보드 단축키

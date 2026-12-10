@@ -34,6 +34,8 @@ export function useStudentSessionGuard({
   const sessionIdRef = useRef<string>('');
   const lastActivityTimeRef = useRef<number>(Date.now());
   const channelRef = useRef<any>(null);
+  const onLogoutRef = useRef(onLogout);
+  onLogoutRef.current = onLogout;
 
   // 1. 세션 식별자 생성 및 유지
   useEffect(() => {
@@ -108,7 +110,7 @@ export function useStudentSessionGuard({
         setShowInactivityWarning(false);
         setKickedOutReason('timeout');
         clearInterval(interval);
-        if (onLogout) onLogout('timeout');
+        onLogoutRef.current?.('timeout');
       } else if (remainingMs <= warningMs) {
         // 1분 미만 남음 -> 경고 모달 표시 및 카운트다운
         setShowInactivityWarning(true);
@@ -126,7 +128,7 @@ export function useStudentSessionGuard({
       });
       clearInterval(interval);
     };
-  }, [enabled, studentId, timeoutMs, warningMs, kickedOutReason, registerUserActivity, showInactivityWarning, onLogout, pauseInactivityTimeout]);
+  }, [enabled, studentId, timeoutMs, warningMs, kickedOutReason, registerUserActivity, showInactivityWarning, pauseInactivityTimeout]);
 
   // 3. [기능 2] 단일 세션 (1계정당 1개 로그인 - 다른 기기에서 로그인 시 기존 기기 자동 로그아웃)
   useEffect(() => {
@@ -147,7 +149,7 @@ export function useStudentSessionGuard({
         // 다른 기기나 다른 브라우저에서 새로 접속함 -> 현재 기기 세션 강제 종료
         console.warn(`[EDUEST Auth] Duplicate login detected for student ${studentId}. Kicking current session.`);
         setKickedOutReason('duplicate_login');
-        if (onLogout) onLogout('duplicate_login');
+        onLogoutRef.current?.('duplicate_login');
       }
     });
 
@@ -169,7 +171,7 @@ export function useStudentSessionGuard({
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [enabled, studentId, kickedOutReason, onLogout]);
+  }, [enabled, studentId, kickedOutReason]);
 
   // 재로그인 또는 홈으로 이동 핸들러
   const handleReloadOrHome = () => {

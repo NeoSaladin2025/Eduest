@@ -40,7 +40,7 @@ import { StudentAwayLog } from '@/app/api/monitoring/away-logs/route';
 import LiveExamMonitoringModal from '@/app/teacher/exammgr/LiveExamMonitoringModal';
 import DirectAlertModal from './DirectAlertModal';
 import { DirectAlertPayload } from '@/lib/directAlertTypes';
-import { enrichInstallmentProctorMeta } from '@/app/teacher/exammgr/treasureTypes';
+import { enrichInstallmentProctorMeta, ensureExamCacheForProctorStates } from '@/app/teacher/exammgr/treasureTypes';
 
 export interface StudentActivity {
   student_id: string;
@@ -529,28 +529,20 @@ ${logDetails}${logs.length > 5 ? `\n  ...외 ${logs.length - 5}건 추가 이탈
   // 🌟 [최초 로드 및 수동 동기화] DB 전수 스캔 및 시험 종료 학생 좀비 상태 정화
   const fetchActiveTestingStudents = useCallback(async () => {
     try {
-      const [studentsRes, proctorRes, examsRes] = await Promise.all([
+      const [studentsRes, proctorRes] = await Promise.all([
         supabase
           .from('students')
           .select('id, name, grade, test_status, test_remaining_sec, test_duration_min, updated_at, last_away_at'),
         fetch('/api/test2/proctor-state')
           .then((r) => r.json())
           .catch(() => ({ states: {} })),
-        fetch('/api/test2/exam')
-          .then((r) => r.json())
-          .catch(() => ({ exams: [] })),
       ]);
-
-      if (examsRes?.success && Array.isArray(examsRes.exams)) {
-        const examMap: Record<string, any> = {};
-        examsRes.exams.forEach((ex: any) => {
-          if (ex?.id) examMap[ex.id] = ex;
-        });
-        examsByIdRef.current = examMap;
-      }
 
       const data = studentsRes.data;
       const activeStates = proctorRes?.states || {};
+
+      // 활성 시험에 필요한 exam_id만 캐시 미보유 시 단건 조회 (30초마다 전체 시험지 풀다운로드 방지)
+      await ensureExamCacheForProctorStates(activeStates, examsByIdRef.current);
 
       if (data && data.length > 0) {
         setLiveMap((prev) => {

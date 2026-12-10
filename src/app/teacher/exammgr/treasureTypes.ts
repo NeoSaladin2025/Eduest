@@ -1408,3 +1408,35 @@ export function computeTreasureCumulativeStats<Q extends CanonicalQuestionLike>(
 
   return rawStats;
 }
+
+/**
+ * 실시간 감시 상태(proctor_states)에서 참조 중인 시험지 ID만 캐시 미보유 시 단건 조회해 채웁니다.
+ * (30초 폴링마다 전체 exam_papers 풀다운로드로 인한 PostgREST Egress 급증을 방지)
+ */
+export async function ensureExamCacheForProctorStates(
+  activeStates: Record<string, any> | null | undefined,
+  cacheMap: Record<string, any>
+): Promise<void> {
+  if (!activeStates || typeof activeStates !== 'object') return;
+  const missingIds = Array.from(
+    new Set(
+      Object.values(activeStates)
+        .map((ps: any) => ps?.exam_id)
+        .filter((eid: any): eid is string => Boolean(eid) && !cacheMap[eid])
+    )
+  );
+  if (missingIds.length === 0) return;
+
+  await Promise.all(
+    missingIds.map((eid) =>
+      fetch(`/api/test2/exam?examId=${encodeURIComponent(eid)}`)
+        .then((r) => r.json())
+        .then((res) => {
+          if (res?.success && res.exam?.id) {
+            cacheMap[res.exam.id] = res.exam;
+          }
+        })
+        .catch(() => {})
+    )
+  );
+}

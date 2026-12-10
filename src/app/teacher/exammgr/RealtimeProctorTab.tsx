@@ -28,7 +28,7 @@ import {
 } from 'lucide-react';
 import { supabase } from '@/lib/supabase';
 import { getProctoringChannel, subscribeProctoringRoom } from '@/lib/proctoringRoom';
-import { enrichInstallmentProctorMeta } from './treasureTypes';
+import { enrichInstallmentProctorMeta, ensureExamCacheForProctorStates } from './treasureTypes';
 
 interface Student {
   id: string;
@@ -251,28 +251,19 @@ export default function RealtimeProctorTab({ allStudents, initialStudentId }: Re
   // 🌟 [핵심 함수] 전체 학생 상태 로드 & 실시간 시험 상세 상태(/api/test2/proctor-state) 스캔
   const fetchStudentsData = useCallback(async () => {
     try {
-      // 1) DB students 기본 상태 로드 + proctor-state + 시험지 메타 병렬 조회
-      const [studentsRes, proctorJson, examsJson] = await Promise.all([
+      // 1) DB students 기본 상태 로드 + proctor-state 병렬 조회
+      const [studentsRes, proctorJson] = await Promise.all([
         supabase
           .from('students')
           .select('id, name, grade, test_status, test_remaining_sec, test_duration_min, updated_at, last_away_at'),
         fetch('/api/test2/proctor-state')
           .then(r => r.json())
           .catch(() => ({ states: {} })),
-        fetch('/api/test2/exam')
-          .then(r => r.json())
-          .catch(() => ({ exams: [] })),
       ]);
 
       const dbStudents = studentsRes.data;
       const activeStates: Record<string, any> = proctorJson?.success && proctorJson.states ? proctorJson.states : {};
-      if (examsJson?.success && Array.isArray(examsJson.exams)) {
-        const examMap: Record<string, any> = {};
-        examsJson.exams.forEach((ex: any) => {
-          if (ex?.id) examMap[ex.id] = ex;
-        });
-        examsByIdRef.current = examMap;
-      }
+      await ensureExamCacheForProctorStates(activeStates, examsByIdRef.current);
 
       if (dbStudents) {
         const map: Record<string, Student> = {};
