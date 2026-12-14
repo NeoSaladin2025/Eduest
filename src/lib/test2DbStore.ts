@@ -46,6 +46,7 @@ function toExamPaperRow(exam: ExamPaper) {
     is_wrong_review: Boolean(exam.is_wrong_review),
     is_special: Boolean(exam.is_special),
     is_treasure_hunt: Boolean(exam.is_treasure_hunt),
+    paper_category: exam.paper_category === 'worksheet' ? 'worksheet' : 'test',
     question_count: Array.isArray(exam.questions) ? exam.questions.length : 0,
     payload: exam,
     created_at: exam.created_at || new Date().toISOString(),

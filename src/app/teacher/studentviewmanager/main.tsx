@@ -23,6 +23,7 @@ interface MenuConfig {
   homework: boolean;
   review: boolean;
   library: boolean;
+  worksheet: boolean;
   textbook: boolean;
   video: boolean;
 }
@@ -33,7 +34,8 @@ const DEFAULT_CONFIG: MenuConfig = {
   homework: true,
   review: true,
   library: true,
-  textbook: true,
+  worksheet: true,
+  textbook: false,
   video: true,
 };
 
@@ -120,7 +122,7 @@ export default function StudentViewManagerMain({ canEdit = true }: { canEdit?: b
   // 전체 켜기
   const handleSelectAll = () => {
     if (!canEdit) return;
-    const allOn: MenuConfig = { test: true, test2: true, homework: true, review: true, library: true, textbook: true, video: true };
+    const allOn: MenuConfig = { test: true, test2: true, homework: true, review: true, library: true, worksheet: true, textbook: true, video: true };
     setConfig(allOn);
     saveConfig(allOn);
   };
@@ -180,15 +182,26 @@ export default function StudentViewManagerMain({ canEdit = true }: { canEdit?: b
       previewActiveStyle: 'bg-indigo-600 text-white shadow-xl scale-105',
     },
     {
-      id: 'textbook' as keyof MenuConfig,
-      name: '내 교재',
-      korLabel: '배정 교재 학습',
-      desc: '선생님이 배정한 맞춤·믹스 교재 단원별 학습 및 해설 열람',
-      icon: <BookOpen size={22} className="text-emerald-500" />,
+      id: 'worksheet' as keyof MenuConfig,
+      name: '학습지',
+      korLabel: '취약 보충 학습지',
+      desc: '선생님이 교재 분석에서 뽑아준 맞춤 보충 학습지 및 학습지용 보물회수 풀이',
+      icon: <FileCheck size={22} className="text-emerald-500" />,
       activeColor: 'bg-emerald-500/10 border-emerald-500 text-emerald-600',
       badgeColor: 'bg-emerald-100 text-emerald-700 border-emerald-200',
-      previewIcon: <BookOpen size={18} />,
+      previewIcon: <FileCheck size={18} />,
       previewActiveStyle: 'bg-emerald-600 text-white shadow-xl scale-105',
+    },
+    {
+      id: 'textbook' as keyof MenuConfig,
+      name: '내 교재',
+      korLabel: '배정 교재 열람 (기본 OFF)',
+      desc: '배정 교재를 학생 화면에서도 직접 열어보고 싶을 때만 ON으로 켜는 옵션 메뉴',
+      icon: <BookOpen size={22} className="text-teal-500" />,
+      activeColor: 'bg-teal-500/10 border-teal-500 text-teal-600',
+      badgeColor: 'bg-teal-100 text-teal-700 border-teal-200',
+      previewIcon: <BookOpen size={18} />,
+      previewActiveStyle: 'bg-teal-600 text-white shadow-xl scale-105',
     },
     {
       id: 'video' as keyof MenuConfig,

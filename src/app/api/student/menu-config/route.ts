@@ -15,6 +15,7 @@ export interface StudentMenuConfig {
   homework: boolean;
   review: boolean;
   library: boolean;
+  worksheet: boolean;
   textbook: boolean;
   video: boolean;
 }
@@ -25,7 +26,8 @@ const DEFAULT_MENU_CONFIG: StudentMenuConfig = {
   homework: true,
   review: true,
   library: true,
-  textbook: true,
+  worksheet: true,
+  textbook: false,
   video: true,
 };
 
@@ -49,7 +51,8 @@ export async function GET() {
       homework: parsed.homework ?? true,
       review: parsed.review ?? true,
       library: parsed.library ?? true,
-      textbook: parsed.textbook ?? true,
+      worksheet: parsed.worksheet ?? true,
+      textbook: parsed.textbook ?? false,
       video: parsed.video ?? true,
     };
 
@@ -73,7 +76,8 @@ export async function POST(req: Request) {
       homework: body.homework ?? true,
       review: body.review ?? true,
       library: body.library ?? true,
-      textbook: body.textbook ?? true,
+      worksheet: body.worksheet ?? true,
+      textbook: body.textbook ?? false,
       video: body.video ?? true,
     };
 

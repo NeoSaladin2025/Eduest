@@ -7,6 +7,7 @@ export type TeacherMenuId =
   | 'studentview'
   | 'classes'
   | 'reviewmgr'
+  | 'textbookanalytics'
   | 'exammgr'
   | 'testdatamgr'
   | 'textbookpubmgr'
@@ -28,6 +29,7 @@ export const ALL_TEACHER_MENU_IDS: TeacherMenuId[] = [
   'studentview',
   'classes',
   'reviewmgr',
+  'textbookanalytics',
   'exammgr',
   'testdatamgr',
   'textbookpubmgr',
@@ -106,6 +108,11 @@ export const MENU_PERMISSION_TREE: PermissionMenuTreeNode[] = [
         id: 'reviewmgr',
         label: '복습 & 과제 관리',
         desc: '복습 현황 모니터링, 특별 복습지 배정',
+      },
+      {
+        id: 'textbookanalytics',
+        label: '학생별 교재 분석',
+        desc: '교재별 5색 바둑판 분석 · 취약 문항 학습지 제작 및 출력',
       },
     ],
   },

@@ -85,7 +85,13 @@ function getPublishModeBadge(mode: PublishedTextbookMode) {
   };
 }
 
-export default function TextbookPublishManagerMain({ canEdit = true }: { canEdit?: boolean } = {}) {
+export default function TextbookPublishManagerMain({
+  canEdit = true,
+  onOpenStudentAnalytics,
+}: {
+  canEdit?: boolean;
+  onOpenStudentAnalytics?: (studentId: string, bookId?: string) => void;
+} = {}) {
   // ── 1. 원천 교재 DB(즐겨찾기 풀) ──
   const [bankBooks, setBankBooks] = useState<Textbook[]>([]);
   const [bankItems, setBankItems] = useState<TextbookItem[]>([]);
@@ -503,7 +509,7 @@ export default function TextbookPublishManagerMain({ canEdit = true }: { canEdit
     setExcludedBankItemIds(new Set());
   };
 
-  function loadBookIntoEditor(book: PublishedTextbook) {
+  async function loadBookIntoEditor(book: PublishedTextbook) {
     setEditingPublishedId(book.id);
     setDraftTitle(book.title);
     setDraftDesc(book.description || '');
@@ -513,6 +519,22 @@ export default function TextbookPublishManagerMain({ canEdit = true }: { canEdit
     setDraftUnits(book.units || []);
     setDraftItems(book.items || []);
     setAssignTargetBookId(book.id);
+
+    if ((!book.items || book.items.length === 0) && (book.item_count || 0) > 0) {
+      try {
+        const res = await fetch(`/api/textbook/publish?bookId=${encodeURIComponent(book.id)}`);
+        const data = await res.json();
+        if (data?.success && data.textbook) {
+          setDraftUnits(data.textbook.units || []);
+          setDraftItems(data.textbook.items || []);
+          setPublishedBooks((prev) =>
+            prev.map((p) => (p.id === book.id ? data.textbook : p))
+          );
+        }
+      } catch (e) {
+        console.error('Failed to lazy-load book items:', e);
+      }
+    }
   }
 
   function startNewDraftBook() {
@@ -1223,7 +1245,7 @@ export default function TextbookPublishManagerMain({ canEdit = true }: { canEdit
                         </div>
                         <div className="text-xs font-black text-slate-900 truncate">{pb.title}</div>
                         <div className="text-[11px] text-slate-500">
-                          {pb.units.length}개 대단원 · {pb.items.length}문항
+                          {pb.units.length}개 대단원 · {pb.item_count ?? pb.items.length}문항
                         </div>
                       </div>
 
@@ -1447,6 +1469,19 @@ export default function TextbookPublishManagerMain({ canEdit = true }: { canEdit
                         <span className="text-[10px] font-bold text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded">
                           보유 {myAssignedBookCount}권
                         </span>
+                      )}
+                      {onOpenStudentAnalytics && myAssignedBookCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenStudentAnalytics(stu.id, activeAssignBook?.id);
+                          }}
+                          className="text-[10px] font-black text-indigo-600 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-1.5 py-0.5 rounded cursor-pointer"
+                          title="학생별 교재 분석 바로가기"
+                        >
+                          📊 분석
+                        </button>
                       )}
                       {isChecked && (
                         <span className="text-[10px] font-black text-emerald-700 bg-emerald-100 px-1.5 py-0.5 rounded">

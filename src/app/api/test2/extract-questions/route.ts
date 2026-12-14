@@ -77,6 +77,7 @@ export async function POST(req: NextRequest) {
     const auth = await requireAnyMenuPermission([
       { menuId: "exammgr", required: "read" },
       { menuId: "testdatamgr", required: "read" },
+      { menuId: "textbookanalytics", required: "read" },
     ]);
     if (!auth.ok) return auth.response;
 

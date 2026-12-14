@@ -33,6 +33,7 @@ interface StudentMenuConfig {
   homework: boolean;
   review: boolean;
   library: boolean;
+  worksheet: boolean;
   textbook: boolean;
   video: boolean;
 }
@@ -43,7 +44,8 @@ const DEFAULT_MENU_CONFIG: StudentMenuConfig = {
   homework: true,
   review: true,
   library: true,
-  textbook: true,
+  worksheet: true,
+  textbook: false,
   video: true,
 };
 
@@ -119,7 +121,7 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
     extractNumber 
   } = useStudentData(resolvedParams.id);
 
-  const [mode, setMode] = useState<'test' | 'homework' | 'review' | 'library' | 'textbook' | 'video'>('review');
+  const [mode, setMode] = useState<'test' | 'homework' | 'review' | 'library' | 'worksheet' | 'textbook' | 'video'>('review');
   const [isTesting, setIsTesting] = useState(false);
   const [currentPath, setCurrentPath] = useState<any[]>([]);
   const [displayLibrary, setDisplayLibrary] = useState<any[]>([]);
@@ -275,7 +277,8 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
               homework: parsed.homework ?? true,
               review: parsed.review ?? true,
               library: parsed.library ?? true,
-              textbook: parsed.textbook ?? true,
+              worksheet: parsed.worksheet ?? true,
+              textbook: parsed.textbook ?? false,
               video: parsed.video ?? true,
             };
             setMenuConfig(cfg);
@@ -479,6 +482,13 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
       return {
         title: '유용한 영상강의 시청 중',
         subDetail: '동영상 학습',
+      };
+    }
+
+    if (mode === 'worksheet') {
+      return {
+        title: '학습지 학습 중',
+        subDetail: '보충 학습지',
       };
     }
 
@@ -1570,6 +1580,7 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
         homework: '숙제(Homework)',
         review: '복습(Review)',
         library: '라이브러리(Library)',
+        worksheet: '학습지',
         textbook: '내 교재',
         video: '유용한 영상강의',
         test: '시험(Test)',
@@ -1773,7 +1784,7 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
     </div>
   );
 
-  const isTakingExam = mode === 'test' && Boolean(testActivity?.isTaking);
+  const isTakingExam = (mode === 'test' || mode === 'worksheet') && Boolean(testActivity?.isTaking);
 
   return (
     <div className={`min-h-screen bg-[#020617] font-sans text-slate-200 overflow-x-hidden ${isTakingExam ? 'p-2 md:p-3' : 'p-4 md:p-12'}`}>
@@ -1870,6 +1881,16 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
                     }`}
                   >
                     <Library size={14} /> Library
+                  </button>
+                )}
+                {menuConfig.worksheet && (
+                  <button
+                    onClick={() => handleSafeChangeMode('worksheet')}
+                    className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-black transition-all cursor-pointer ${
+                      (mode as string) === 'worksheet' ? 'bg-emerald-600 text-white shadow-lg' : 'text-slate-400 hover:text-white hover:bg-white/5'
+                    }`}
+                  >
+                    <FileCheck size={14} /> 학습지
                   </button>
                 )}
                 {menuConfig.textbook && (
@@ -1987,6 +2008,11 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
                   <Library size={18}/> Library
                 </button>
               )}
+              {menuConfig.worksheet && (
+                <button onClick={() => changeMode('worksheet')} className={`flex items-center gap-3 px-6 md:px-10 py-4 md:py-5 rounded-[24px] text-xs font-black uppercase tracking-widest transition-all ${mode === 'worksheet' ? 'bg-emerald-600 text-white shadow-xl scale-105' : 'text-slate-500 hover:text-white'}`}>
+                  <FileCheck size={18}/> 학습지
+                </button>
+              )}
               {menuConfig.textbook && (
                 <button onClick={() => changeMode('textbook')} className={`flex items-center gap-3 px-6 md:px-10 py-4 md:py-5 rounded-[24px] text-xs font-black uppercase tracking-widest transition-all ${mode === 'textbook' ? 'bg-emerald-600 text-white shadow-xl scale-105' : 'text-slate-500 hover:text-white'}`}>
                   <BookOpen size={18}/> 내 교재
@@ -2014,8 +2040,9 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
 
         {!showReviewer && (
           <div className="animate-in fade-in zoom-in duration-500">
-            {mode === 'test' ? (
+            {mode === 'test' || mode === 'worksheet' ? (
               <StudentTest2View
+                key={mode}
                 studentId={student?.id}
                 studentName={student?.name}
                 studentGrade={student?.grade}
@@ -2027,6 +2054,7 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
                 onToggleTopMenu={() => setIsTopMenuOpen((prev) => !prev)}
                 onTestActivityChange={setTestActivity}
                 isMonitored={isMonitored}
+                paperCategoryFilter={mode === 'worksheet' ? 'worksheet' : 'test'}
               />
             ) : mode === 'homework' ? (
               /* 🌟 [1번 스샷 반영] 부여받은 숙제 확인 화면 (최근 숙제 및 히스토리) */

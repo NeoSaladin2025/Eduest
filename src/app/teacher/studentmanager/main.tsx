@@ -135,7 +135,11 @@ function getFolderPath(nodeId: string, nodes: FolderNode[], currentPath: string[
   return null;
 }
 
-export default function StudentManagerMain() {
+export default function StudentManagerMain({
+  onOpenStudentAnalytics,
+}: {
+  onOpenStudentAnalytics?: (studentId: string) => void;
+} = {}) {
   const [students, setStudents] = useState<Student[]>([]);
   const [name, setName] = useState('');
   const [grade, setGrade] = useState('');
@@ -2161,6 +2165,19 @@ export default function StudentManagerMain() {
                           <BarChart3 size={13} />
                           <span>성적 리포트</span>
                         </button>
+
+                        {onOpenStudentAnalytics && (
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onOpenStudentAnalytics(student.id);
+                            }}
+                            className="flex items-center gap-1 px-2.5 py-1.5 bg-purple-50 hover:bg-purple-100 border border-purple-200/80 rounded-xl text-purple-700 font-black text-xs transition-all cursor-pointer"
+                            title="학생별 교재 바둑판 분석 바로가기"
+                          >
+                            <span>교재 분석</span>
+                          </button>
+                        )}
                       </div>
                     </div>
                     

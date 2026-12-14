@@ -100,6 +100,7 @@ interface StudentTest2ViewProps {
     pauseAndExitToMenu?: () => Promise<void>;
   }) => void;
   isMonitored?: boolean;
+  paperCategoryFilter?: 'test' | 'worksheet';
 }
 
 // ⚡ 브라우저 초고속 이미지 리사이징 & 압축 (가로/세로 최대 1200px, JPEG 0.70 퀄리티)
@@ -226,6 +227,7 @@ export default function StudentTest2View({
   onToggleTopMenu,
   onTestActivityChange,
   isMonitored = false,
+  paperCategoryFilter = 'test',
 }: StudentTest2ViewProps) {
   const isMonitoredRef = useRef<boolean>(Boolean(isMonitored));
   isMonitoredRef.current = Boolean(isMonitored);
@@ -636,10 +638,27 @@ export default function StudentTest2View({
       const bundleData = await bundleRes.json();
 
       if (examData.success) {
-        setExamList(examData.exams || []);
+        const rawList: any[] = examData.exams || [];
+        const filtered =
+          paperCategoryFilter === 'worksheet'
+            ? rawList.filter((e) => e.paper_category === 'worksheet' || e.title?.startsWith('[학습지]'))
+            : rawList.filter((e) => e.paper_category !== 'worksheet' && !e.title?.startsWith('[학습지]'));
+        setExamList(filtered);
+
+        if (paperCategoryFilter === 'worksheet') {
+          const hasNormal = filtered.some(
+            (e) => !e.is_treasure_hunt && !e.title?.includes('보물회수') && !e.title?.includes('[보물]')
+          );
+          const hasTreasure = filtered.some(
+            (e) => e.is_treasure_hunt || e.title?.includes('보물회수') || e.title?.includes('[보물]')
+          );
+          if (!hasNormal && hasTreasure) {
+            setListTab('treasure');
+          }
+        }
       }
       if (bundleData.success) {
-        setBundleList(bundleData.bundles || []);
+        setBundleList(paperCategoryFilter === 'worksheet' ? [] : bundleData.bundles || []);
       }
       if (tempProgRes) {
         const tempProgData = await tempProgRes.json().catch(() => null);
@@ -2288,59 +2307,75 @@ export default function StudentTest2View({
           )}
           <div className="text-center space-y-3">
             <h2 className="text-3xl md:text-5xl font-black italic tracking-tighter uppercase text-white">
-              ASSIGNED <span className="text-violet-500">EXAMS</span>
+              {paperCategoryFilter === 'worksheet' ? (
+                <>
+                  ASSIGNED <span className="text-emerald-400">WORKSHEETS</span>
+                </>
+              ) : (
+                <>
+                  ASSIGNED <span className="text-violet-500">EXAMS</span>
+                </>
+              )}
             </h2>
             <p className="text-xs md:text-sm font-bold text-slate-400">
-              선생님이 배정한 단일 시험지 및 카트리지(묶음) 시험지 목록입니다.
+              {paperCategoryFilter === 'worksheet'
+                ? '선생님이 교재 분석을 통해 배정한 맞춤 보충 학습지 및 학습지용 보물회수 목록입니다.'
+                : '선생님이 배정한 단일 시험지 및 카트리지(묶음) 시험지 목록입니다.'}
             </p>
 
-            {/* 탭 전환 (단일 시험지 vs 카트리지 묶음 vs 오답 시험지) */}
+            {/* 탭 전환 */}
             <div className="flex justify-center pt-2">
-              <div className="bg-white/5 p-1 rounded-2xl border border-white/10 flex gap-1">
+              <div className="bg-white/5 p-1 rounded-2xl border border-white/10 flex gap-1 flex-wrap justify-center">
                 <button
                   onClick={() => setListTab('single')}
                   className={`flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-black transition-all ${
                     listTab === 'single'
-                      ? 'bg-violet-600 text-white shadow-lg shadow-violet-600/30'
+                      ? paperCategoryFilter === 'worksheet'
+                        ? 'bg-emerald-600 text-white shadow-lg shadow-emerald-600/30'
+                        : 'bg-violet-600 text-white shadow-lg shadow-violet-600/30'
                       : 'text-slate-400 hover:text-white'
                   }`}
                 >
                   <FileCheck size={16} />
-                  단일 시험지 ({singleExams.length})
+                  {paperCategoryFilter === 'worksheet' ? `일반 학습지 (${singleExams.length})` : `단일 시험지 (${singleExams.length})`}
                 </button>
-                <button
-                  onClick={() => setListTab('special')}
-                  className={`flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-black transition-all ${
-                    listTab === 'special'
-                      ? 'bg-amber-500 text-slate-950 shadow-lg shadow-amber-500/30 font-extrabold'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  <Sparkles size={16} className={listTab === 'special' ? 'text-slate-950 fill-slate-950' : 'text-amber-400'} />
-                  스페셜 시험지 ({specialExams.length})
-                </button>
-                <button
-                  onClick={() => setListTab('bundle')}
-                  className={`flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-black transition-all ${
-                    listTab === 'bundle'
-                      ? 'bg-violet-600 text-white shadow-lg shadow-violet-600/30'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  <Layers size={16} />
-                  시험지 묶음 카트리지 ({bundleList.length})
-                </button>
-                <button
-                  onClick={() => setListTab('wrong')}
-                  className={`flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-black transition-all ${
-                    listTab === 'wrong'
-                      ? 'bg-rose-600 text-white shadow-lg shadow-rose-600/30'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  <RotateCcw size={16} />
-                  오답 시험지 ({wrongExams.length})
-                </button>
+                {paperCategoryFilter !== 'worksheet' && (
+                  <>
+                    <button
+                      onClick={() => setListTab('special')}
+                      className={`flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-black transition-all ${
+                        listTab === 'special'
+                          ? 'bg-amber-500 text-slate-950 shadow-lg shadow-amber-500/30 font-extrabold'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      <Sparkles size={16} className={listTab === 'special' ? 'text-slate-950 fill-slate-950' : 'text-amber-400'} />
+                      스페셜 시험지 ({specialExams.length})
+                    </button>
+                    <button
+                      onClick={() => setListTab('bundle')}
+                      className={`flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-black transition-all ${
+                        listTab === 'bundle'
+                          ? 'bg-violet-600 text-white shadow-lg shadow-violet-600/30'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      <Layers size={16} />
+                      시험지 묶음 카트리지 ({bundleList.length})
+                    </button>
+                    <button
+                      onClick={() => setListTab('wrong')}
+                      className={`flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-black transition-all ${
+                        listTab === 'wrong'
+                          ? 'bg-rose-600 text-white shadow-lg shadow-rose-600/30'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      <RotateCcw size={16} />
+                      오답 시험지 ({wrongExams.length})
+                    </button>
+                  </>
+                )}
                 <button
                   onClick={() => setListTab('treasure')}
                   className={`flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-black transition-all ${
@@ -2350,7 +2385,9 @@ export default function StudentTest2View({
                   }`}
                 >
                   <Sparkles size={16} className={listTab === 'treasure' ? 'text-slate-950 fill-slate-950 animate-bounce' : 'text-amber-400 animate-pulse'} />
-                  <span className="tracking-tight">💎 보물회수 ({treasureExams.length})</span>
+                  <span className="tracking-tight">
+                    💎 {paperCategoryFilter === 'worksheet' ? `보물회수 학습지 (${treasureExams.length})` : `보물회수 (${treasureExams.length})`}
+                  </span>
                 </button>
               </div>
             </div>

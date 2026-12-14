@@ -10,93 +10,14 @@ import {
 } from '@/lib/textbookPublishTypes';
 import { TextbookUnit } from '@/lib/textbookTypes';
 import { getMaxDepthOfUnits, recomputeUnitCodes } from '@/lib/textbookTreeUtils';
-import { requireMenuPermission } from '@/lib/teacherPermissionServer';
+import { getStudentLedgerForTeacherDb } from '@/lib/studentQuestionLedger';
+import { requireAnyMenuPermission, requireMenuPermission } from '@/lib/teacherPermissionServer';
 
 const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
   process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
 );
 
-const PUBLISHED_TEXTBOOKS_DRIVE_ID = 'published_textbooks_list_data';
-const TEXTBOOK_ASSIGNMENTS_DRIVE_ID = 'textbook_assignments_data';
-
-async function getPublishedTextbooks(): Promise<PublishedTextbook[]> {
-  const { data } = await supabase
-    .from('exam_library')
-    .select('file_data')
-    .eq('drive_id', PUBLISHED_TEXTBOOKS_DRIVE_ID)
-    .maybeSingle();
-
-  if (!data?.file_data) return [];
-  try {
-    const parsed = JSON.parse(data.file_data);
-    return Array.isArray(parsed.publishedTextbooks) ? parsed.publishedTextbooks : [];
-  } catch {
-    return [];
-  }
-}
-
-async function savePublishedTextbooks(publishedTextbooks: PublishedTextbook[]) {
-  const jsonString = JSON.stringify({
-    publishedTextbooks,
-    updated_at: new Date().toISOString(),
-  });
-
-  const { error } = await supabase.from('exam_library').upsert(
-    {
-      drive_id: PUBLISHED_TEXTBOOKS_DRIVE_ID,
-      name: 'published_textbooks_list.json',
-      type: 'file',
-      grade: '공통',
-      file_data: jsonString,
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: 'drive_id' }
-  );
-
-  if (error) throw new Error(`생성 교재 저장 실패: ${error.message}`);
-}
-
-async function getTextbookAssignments(): Promise<TextbookAssignment[]> {
-  const { data } = await supabase
-    .from('exam_library')
-    .select('file_data')
-    .eq('drive_id', TEXTBOOK_ASSIGNMENTS_DRIVE_ID)
-    .maybeSingle();
-
-  if (!data?.file_data) return [];
-  try {
-    const parsed = JSON.parse(data.file_data);
-    return Array.isArray(parsed.assignments) ? parsed.assignments : [];
-  } catch {
-    return [];
-  }
-}
-
-async function saveTextbookAssignments(assignments: TextbookAssignment[]) {
-  const jsonString = JSON.stringify({
-    assignments,
-    updated_at: new Date().toISOString(),
-  });
-
-  const { error } = await supabase.from('exam_library').upsert(
-    {
-      drive_id: TEXTBOOK_ASSIGNMENTS_DRIVE_ID,
-      name: 'textbook_assignments.json',
-      type: 'file',
-      grade: '공통',
-      file_data: jsonString,
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: 'drive_id' }
-  );
-
-  if (error) throw new Error(`교재 배정 저장 실패: ${error.message}`);
-}
-
-/**
- * 입력 단원 트리 ID 매핑 & 계층 번호 정규화
- */
 function normalizePublishedTreeAndItems(
   publishedId: string,
   rawUnits: any[],
@@ -119,9 +40,7 @@ function normalizePublishedTreeAndItems(
           ? node.id
           : `pu_${Date.now()}_${depth}_${order}_${Math.random().toString(36).substring(2, 6)}`;
 
-      if (node.id) {
-        oldIdToNewId.set(node.id, newId);
-      }
+      if (node.id) oldIdToNewId.set(node.id, newId);
       newIdToCode.set(newId, code);
 
       const children = Array.isArray(node.children)
@@ -143,7 +62,6 @@ function normalizePublishedTreeAndItems(
 
   const normalizedUnits = recomputeUnitCodes(cloneUnits(rawUnits, null, 1, ''));
 
-  // unit별 order_index 부여
   const perUnitOrder = new Map<string, number>();
   const normalizedItems: PublishedTextbookItem[] = [];
 
@@ -179,53 +97,201 @@ function normalizePublishedTreeAndItems(
   return { units: normalizedUnits, items: normalizedItems };
 }
 
+function mapBookRow(row: any, includeItems: boolean): PublishedTextbook {
+  return {
+    id: row.id,
+    title: row.title,
+    description: row.description || '',
+    grade_tag: row.grade_tag || '공통',
+    publish_mode: (row.publish_mode || 'selective') as PublishedTextbookMode,
+    source_books: Array.isArray(row.source_books) ? row.source_books : [],
+    units: Array.isArray(row.units) ? row.units : [],
+    items: includeItems && Array.isArray(row.items) ? row.items : [],
+    unit_count: typeof row.unit_count === 'number' ? row.unit_count : (row.units?.length || 0),
+    item_count:
+      typeof row.item_count === 'number'
+        ? row.item_count
+        : Array.isArray(row.items)
+        ? row.items.length
+        : 0,
+    max_depth: typeof row.max_depth === 'number' ? row.max_depth : 2,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
 // GET:
-// - ?studentId=... -> 학생 포털 '내 교재'용 배정 교재 목록 반환
-// - 기본(교사용) -> 전체 생성 교재 + 배정 현황 + 학년 무관 전체 학생 목록 반환
+// 1. ?mode=teacher_analytics_init -> 교사 분석 화면 초기 명단+배정 요약 (초경량, items 없음)
+// 2. ?mode=teacher_analytics&studentId=...&since=... -> 특정 학생 배정 교재 + 통합 원장 (since 변경분 없으면 upToDate)
+// 3. ?bookId=... -> 단일 교재 상세(items 포함)
+// 4. ?studentId=... -> 학생 포털 '내 교재'용 배정 교재
+// 5. 기본 -> 교사용 '교재 생성 및 배정' 목록 (items 제외 요약 + 배정 + 학생 명단)
 export async function GET(req: NextRequest) {
   try {
     const { searchParams } = new URL(req.url);
+    const mode = searchParams.get('mode');
     const studentId = searchParams.get('studentId');
+    const bookId = searchParams.get('bookId');
+    const since = searchParams.get('since');
 
-    const [publishedTextbooks, assignments] = await Promise.all([
-      getPublishedTextbooks(),
-      getTextbookAssignments(),
-    ]);
+    // 1. 교사 분석 화면 초기화 (학생 명단 + 교재 배정 요약)
+    if (mode === 'teacher_analytics_init') {
+      const auth = await requireMenuPermission('textbookanalytics', 'read');
+      if (!auth.ok) return auth.response;
 
-    if (studentId) {
-      const studentAssignments = assignments.filter((a) => a.student_id === studentId);
-      const assignedMap = new Map(studentAssignments.map((a) => [a.published_textbook_id, a]));
-
-      const myBooks = publishedTextbooks
-        .filter((tb) => assignedMap.has(tb.id))
-        .map((tb) => ({
-          ...tb,
-          assignment: assignedMap.get(tb.id)!,
-        }))
-        .sort((a, b) =>
-          (b.assignment.assigned_at || '').localeCompare(a.assignment.assigned_at || '')
-        );
+      const [{ data: stuRows }, { data: assignRows }] = await Promise.all([
+        supabase
+          .from('students')
+          .select('id, name, grade')
+          .order('grade', { ascending: true })
+          .order('name', { ascending: true }),
+        supabase
+          .from('textbook_assignments')
+          .select('id, published_textbook_id, student_id, student_name, student_grade, assigned_at'),
+      ]);
 
       return NextResponse.json({
         success: true,
-        textbooks: myBooks,
+        students: (stuRows || []).map((s: any) => ({
+          id: s.id,
+          name: s.name,
+          grade: s.grade || '미지정',
+        })),
+        assignments: assignRows || [],
       });
     }
 
-    const auth = await requireMenuPermission('textbookpubmgr', 'read');
-    if (!auth.ok) return auth.response;
+    // 2. 교사 학생별 교재 분석 조회 (로컬 캐시 최신화 지원)
+    if (mode === 'teacher_analytics' && studentId) {
+      const auth = await requireMenuPermission('textbookanalytics', 'read');
+      if (!auth.ok) return auth.response;
 
-    const { data: studentRows, error: stuErr } = await supabase
-      .from('students')
-      .select('id, name, grade')
-      .order('grade', { ascending: true })
-      .order('name', { ascending: true });
+      const [{ data: assignRows, error: aErr }, ledgerResult] = await Promise.all([
+        supabase
+          .from('textbook_assignments')
+          .select('*')
+          .eq('student_id', studentId)
+          .order('assigned_at', { ascending: false }),
+        getStudentLedgerForTeacherDb(studentId, since),
+      ]);
 
-    if (stuErr) {
-      console.error('Failed to fetch students for textbook assignment:', stuErr);
+      if (aErr) throw new Error(`배정 목록 조회 실패: ${aErr.message}`);
+
+      const bookIds = Array.from(
+        new Set((assignRows || []).map((a: any) => a.published_textbook_id).filter(Boolean))
+      );
+
+      let books: PublishedTextbook[] = [];
+      if (bookIds.length > 0) {
+        const { data: bookRows, error: bErr } = await supabase
+          .from('published_textbooks')
+          .select('*')
+          .in('id', bookIds)
+          .order('created_at', { ascending: false });
+        if (bErr) throw new Error(`교재 상세 조회 실패: ${bErr.message}`);
+        books = (bookRows || []).map((r: any) => mapBookRow(r, true));
+      }
+
+      return NextResponse.json({
+        success: true,
+        textbooks: books,
+        assignments: assignRows || [],
+        ledger: ledgerResult,
+        syncedAt: new Date().toISOString(),
+      });
     }
 
-    const students: SimpleStudentOption[] = (studentRows || []).map((s: any) => ({
+    // 3. 단일 교재 전체(items 포함) 조회
+    if (bookId) {
+      const auth = await requireAnyMenuPermission([
+        { menuId: 'textbookpubmgr', required: 'read' },
+        { menuId: 'textbookanalytics', required: 'read' },
+      ]);
+      if (!auth.ok) return auth.response;
+
+      const { data: row, error } = await supabase
+        .from('published_textbooks')
+        .select('*')
+        .eq('id', bookId)
+        .maybeSingle();
+
+      if (error) throw new Error(`교재 단건 조회 실패: ${error.message}`);
+      if (!row) {
+        return NextResponse.json({ success: false, error: '교재를 찾을 수 없습니다.' }, { status: 404 });
+      }
+      return NextResponse.json({ success: true, textbook: mapBookRow(row, true) });
+    }
+
+    // 4. 학생 포털 '내 교재' (ON일 때만 사용)
+    if (studentId) {
+      const { data: assignRows, error: aErr } = await supabase
+        .from('textbook_assignments')
+        .select('*')
+        .eq('student_id', studentId)
+        .order('assigned_at', { ascending: false });
+
+      if (aErr) throw new Error(`학생 배정 조회 실패: ${aErr.message}`);
+
+      const assignMap = new Map<string, TextbookAssignment>();
+      (assignRows || []).forEach((a: any) => {
+        assignMap.set(a.published_textbook_id, a as TextbookAssignment);
+      });
+      const bookIds = Array.from(assignMap.keys());
+      if (bookIds.length === 0) {
+        return NextResponse.json({ success: true, textbooks: [] });
+      }
+
+      const { data: bookRows, error: bErr } = await supabase
+        .from('published_textbooks')
+        .select('*')
+        .in('id', bookIds);
+      if (bErr) throw new Error(`학생 교재 조회 실패: ${bErr.message}`);
+
+      const myBooks = (bookRows || [])
+        .map((r: any) => ({
+          ...mapBookRow(r, true),
+          assignment: assignMap.get(r.id),
+        }))
+        .sort((a, b) =>
+          (b.assignment?.assigned_at || '').localeCompare(a.assignment?.assigned_at || '')
+        );
+
+      return NextResponse.json({ success: true, textbooks: myBooks });
+    }
+
+    // 5. 기본 교사용 '교재 생성 및 배정' (경량 요약 목록 + 배정 + 학생)
+    const auth = await requireAnyMenuPermission([
+      { menuId: 'textbookpubmgr', required: 'read' },
+      { menuId: 'textbookanalytics', required: 'read' },
+    ]);
+    if (!auth.ok) return auth.response;
+
+    const includeItems = searchParams.get('includeItems') === '1';
+    const bookSelect = includeItems
+      ? '*'
+      : 'id, title, description, grade_tag, publish_mode, source_books, units, unit_count, item_count, max_depth, created_at, updated_at';
+
+    const [{ data: bookRows, error: bErr }, { data: assignRows, error: aErr }, { data: stuRows }] =
+      await Promise.all([
+        supabase
+          .from('published_textbooks')
+          .select(bookSelect)
+          .order('created_at', { ascending: false }),
+        supabase
+          .from('textbook_assignments')
+          .select('*')
+          .order('assigned_at', { ascending: false }),
+        supabase
+          .from('students')
+          .select('id, name, grade')
+          .order('grade', { ascending: true })
+          .order('name', { ascending: true }),
+      ]);
+
+    if (bErr) throw new Error(`교재 목록 조회 실패: ${bErr.message}`);
+    if (aErr) throw new Error(`배정 목록 조회 실패: ${aErr.message}`);
+
+    const students: SimpleStudentOption[] = (stuRows || []).map((s: any) => ({
       id: s.id,
       name: s.name,
       grade: s.grade || '미지정',
@@ -233,8 +299,8 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json({
       success: true,
-      publishedTextbooks,
-      assignments,
+      publishedTextbooks: (bookRows || []).map((r: any) => mapBookRow(r, includeItems)),
+      assignments: assignRows || [],
       students,
     });
   } catch (error: any) {
@@ -243,7 +309,7 @@ export async function GET(req: NextRequest) {
   }
 }
 
-// POST: 실전 교재 생성 / 수정 / 삭제 및 학년 무관 학생 배정
+// POST: 정규화 테이블 CRUD (실전 교재 생성/수정/삭제 + 학년 무관 배정)
 export async function POST(req: NextRequest) {
   try {
     const auth = await requireMenuPermission('textbookpubmgr', 'write');
@@ -252,12 +318,6 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const { action } = body;
 
-    const [publishedTextbooks, assignments] = await Promise.all([
-      getPublishedTextbooks(),
-      getTextbookAssignments(),
-    ]);
-
-    // 1. 실전 교재 생성 (통째로 / 단원·문항 선별 / 복수 교재 믹스)
     if (action === 'create_published_textbook') {
       const {
         title,
@@ -298,7 +358,7 @@ export async function POST(req: NextRequest) {
         : [];
 
       const now = new Date().toISOString();
-      const newBook: PublishedTextbook = {
+      const rowToInsert = {
         id: publishedId,
         title: String(title).trim(),
         description: description ? String(description).trim() : '',
@@ -307,22 +367,22 @@ export async function POST(req: NextRequest) {
         source_books: sourceBooksClean,
         units,
         items,
+        unit_count: units.length,
+        item_count: items.length,
         max_depth: getMaxDepthOfUnits(units),
         created_at: now,
         updated_at: now,
       };
 
-      const updated = [newBook, ...publishedTextbooks];
-      await savePublishedTextbooks(updated);
+      const { error } = await supabase.from('published_textbooks').insert(rowToInsert);
+      if (error) throw new Error(`교재 생성 실패: ${error.message}`);
 
       return NextResponse.json({
         success: true,
-        textbook: newBook,
-        publishedTextbooks: updated,
+        textbook: mapBookRow(rowToInsert, true),
       });
     }
 
-    // 2. 생성된 교재 구성 수정 (제목, 설명, 단원, 문항, 추가 믹스 반영)
     if (action === 'update_published_textbook') {
       const {
         id,
@@ -339,27 +399,32 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ success: false, error: '교재 ID가 필요합니다.' }, { status: 400 });
       }
 
-      const idx = publishedTextbooks.findIndex((t) => t.id === id);
-      if (idx === -1) {
+      const { data: prev, error: fErr } = await supabase
+        .from('published_textbooks')
+        .select('*')
+        .eq('id', id)
+        .maybeSingle();
+
+      if (fErr) throw new Error(`교재 조회 실패: ${fErr.message}`);
+      if (!prev) {
         return NextResponse.json({ success: false, error: '교재를 찾을 수 없습니다.' }, { status: 404 });
       }
 
-      const prev = publishedTextbooks[idx];
-      let nextUnits = prev.units;
-      let nextItems = prev.items;
+      let nextUnits = prev.units || [];
+      let nextItems = prev.items || [];
 
       if (Array.isArray(rawUnits)) {
         const normalized = normalizePublishedTreeAndItems(
           id,
           rawUnits,
-          Array.isArray(rawItems) ? rawItems : prev.items
+          Array.isArray(rawItems) ? rawItems : prev.items || []
         );
         nextUnits = normalized.units;
         nextItems = normalized.items;
       }
 
-      const updatedBook: PublishedTextbook = {
-        ...prev,
+      const now = new Date().toISOString();
+      const patch = {
         title: title !== undefined ? String(title).trim() : prev.title,
         description: description !== undefined ? String(description).trim() : prev.description,
         grade_tag: grade_tag !== undefined ? String(grade_tag) : prev.grade_tag,
@@ -367,44 +432,39 @@ export async function POST(req: NextRequest) {
         source_books: Array.isArray(source_books) ? source_books : prev.source_books,
         units: nextUnits,
         items: nextItems,
+        unit_count: nextUnits.length,
+        item_count: nextItems.length,
         max_depth: getMaxDepthOfUnits(nextUnits),
-        updated_at: new Date().toISOString(),
+        updated_at: now,
       };
 
-      const nextList = [...publishedTextbooks];
-      nextList[idx] = updatedBook;
-      await savePublishedTextbooks(nextList);
+      const { data: updatedRow, error: uErr } = await supabase
+        .from('published_textbooks')
+        .update(patch)
+        .eq('id', id)
+        .select('*')
+        .single();
+
+      if (uErr) throw new Error(`교재 수정 실패: ${uErr.message}`);
 
       return NextResponse.json({
         success: true,
-        textbook: updatedBook,
-        publishedTextbooks: nextList,
+        textbook: mapBookRow(updatedRow, true),
       });
     }
 
-    // 3. 생성된 교재 삭제 (배정 내역도 연쇄 삭제)
     if (action === 'delete_published_textbook') {
       const { id } = body;
       if (!id) {
         return NextResponse.json({ success: false, error: '교재 ID가 필요합니다.' }, { status: 400 });
       }
 
-      const nextBooks = publishedTextbooks.filter((t) => t.id !== id);
-      const nextAssignments = assignments.filter((a) => a.published_textbook_id !== id);
+      const { error } = await supabase.from('published_textbooks').delete().eq('id', id);
+      if (error) throw new Error(`교재 삭제 실패: ${error.message}`);
 
-      await Promise.all([
-        savePublishedTextbooks(nextBooks),
-        saveTextbookAssignments(nextAssignments),
-      ]);
-
-      return NextResponse.json({
-        success: true,
-        publishedTextbooks: nextBooks,
-        assignments: nextAssignments,
-      });
+      return NextResponse.json({ success: true });
     }
 
-    // 4. 학년 무관 학생 배정 동기화 (체크된 학생 목록을 한 번에 저장)
     if (action === 'sync_assignments') {
       const { publishedTextbookId, students: targetStudents, note } = body;
       if (!publishedTextbookId || !Array.isArray(targetStudents)) {
@@ -414,29 +474,23 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const tb = publishedTextbooks.find((t) => t.id === publishedTextbookId);
-      if (!tb) {
-        return NextResponse.json({ success: false, error: '배정할 교재를 찾을 수 없습니다.' }, { status: 404 });
-      }
+      const { data: existingForBook } = await supabase
+        .from('textbook_assignments')
+        .select('*')
+        .eq('published_textbook_id', publishedTextbookId);
 
-      const otherAssignments = assignments.filter(
-        (a) => a.published_textbook_id !== publishedTextbookId
-      );
-      const existingByStudent = new Map(
-        assignments
-          .filter((a) => a.published_textbook_id === publishedTextbookId)
-          .map((a) => [a.student_id, a])
-      );
+      const existingMap = new Map<string, any>();
+      (existingForBook || []).forEach((a: any) => existingMap.set(a.student_id, a));
 
+      const targetIdSet = new Set<string>();
+      const upserts: any[] = [];
       const now = new Date().toISOString();
-      const seenStudentIds = new Set<string>();
-      const syncedForBook: TextbookAssignment[] = [];
 
       for (const stu of targetStudents) {
-        if (!stu?.id || seenStudentIds.has(stu.id)) continue;
-        seenStudentIds.add(stu.id);
-        const prev = existingByStudent.get(stu.id);
-        syncedForBook.push(
+        if (!stu?.id || targetIdSet.has(stu.id)) continue;
+        targetIdSet.add(stu.id);
+        const prev = existingMap.get(stu.id);
+        upserts.push(
           prev
             ? {
                 ...prev,
@@ -445,7 +499,7 @@ export async function POST(req: NextRequest) {
                 note: note !== undefined ? note : prev.note,
               }
             : {
-                id: `tba_${Date.now()}_${syncedForBook.length}_${Math.random().toString(36).substring(2, 6)}`,
+                id: `tba_${Date.now()}_${upserts.length}_${Math.random().toString(36).substring(2, 6)}`,
                 published_textbook_id: publishedTextbookId,
                 student_id: stu.id,
                 student_name: stu.name || '학생',
@@ -457,17 +511,37 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const nextAssignments = [...otherAssignments, ...syncedForBook];
-      await saveTextbookAssignments(nextAssignments);
+      const toDeleteIds = (existingForBook || [])
+        .filter((a: any) => !targetIdSet.has(a.student_id))
+        .map((a: any) => a.id);
+
+      if (toDeleteIds.length > 0) {
+        const { error: dErr } = await supabase
+          .from('textbook_assignments')
+          .delete()
+          .in('id', toDeleteIds);
+        if (dErr) throw new Error(`배정 해제 실패: ${dErr.message}`);
+      }
+
+      if (upserts.length > 0) {
+        const { error: uErr } = await supabase
+          .from('textbook_assignments')
+          .upsert(upserts, { onConflict: 'published_textbook_id,student_id' });
+        if (uErr) throw new Error(`배정 저장 실패: ${uErr.message}`);
+      }
+
+      const { data: allAssignments } = await supabase
+        .from('textbook_assignments')
+        .select('*')
+        .order('assigned_at', { ascending: false });
 
       return NextResponse.json({
         success: true,
-        assignments: nextAssignments,
-        assignedCount: syncedForBook.length,
+        assignments: allAssignments || [],
+        assignedCount: upserts.length,
       });
     }
 
-    // 5. 개별 학생 배정 해제
     if (action === 'unassign_student') {
       const { publishedTextbookId, studentId } = body;
       if (!publishedTextbookId || !studentId) {
@@ -477,12 +551,20 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const nextAssignments = assignments.filter(
-        (a) => !(a.published_textbook_id === publishedTextbookId && a.student_id === studentId)
-      );
-      await saveTextbookAssignments(nextAssignments);
+      const { error } = await supabase
+        .from('textbook_assignments')
+        .delete()
+        .eq('published_textbook_id', publishedTextbookId)
+        .eq('student_id', studentId);
 
-      return NextResponse.json({ success: true, assignments: nextAssignments });
+      if (error) throw new Error(`배정 해제 실패: ${error.message}`);
+
+      const { data: allAssignments } = await supabase
+        .from('textbook_assignments')
+        .select('*')
+        .order('assigned_at', { ascending: false });
+
+      return NextResponse.json({ success: true, assignments: allAssignments || [] });
     }
 
     return NextResponse.json({ success: false, error: '지원하지 않는 action입니다.' }, { status: 400 });

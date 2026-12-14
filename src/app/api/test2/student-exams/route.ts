@@ -22,6 +22,10 @@ import {
   getInstallmentActiveQuestions,
   getInstallmentGlobalRound,
 } from "@/app/teacher/exammgr/treasureTypes";
+import {
+  recordSolveEventsToLedgerDb,
+  type QuestionSolveEvent,
+} from "@/lib/studentQuestionLedger";
 
 const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -388,6 +392,7 @@ export async function GET(req: NextRequest) {
         enable_lockdown: e.enable_lockdown,
         student_overrides: e.student_overrides,
         is_treasure_hunt: (e as any).is_treasure_hunt,
+        paper_category: (e as any).paper_category || 'test',
         treasure_config: (e as any).treasure_config,
         base_exam_title: (e as any).base_exam_title,
         wrong_round: (e as any).wrong_round,
@@ -689,6 +694,36 @@ export async function POST(req: NextRequest) {
 
     await upsertSubmissionDb(newSubmission);
 
+    // 통합 문항 정·오답 원장 실시간 누적 (테스트 DB / 학습지 공용)
+    try {
+      const roundTag = isInstallmentSubmission
+        ? `s${setIndex}r${setRound}`
+        : `r${targetRound}`;
+      const ledgerSource = exam.paper_category === 'worksheet' ? 'worksheet' : 'test';
+      const solvedAtIso = newSubmission.submitted_at;
+      const ledgerEvents: QuestionSolveEvent[] = [];
+
+      for (const [qId, ans] of Object.entries(gradedAnswers)) {
+        if (ans.is_correct !== true && ans.is_correct !== false) continue;
+        const driveId = ans.solution_drive_id;
+        if (!driveId) continue;
+        ledgerEvents.push({
+          event_id: `sub_${examId}_${roundTag}_${qId}`,
+          source: ledgerSource,
+          source_title: exam.title,
+          drive_id: driveId,
+          canonical_key: driveId,
+          is_correct: ans.is_correct === true,
+          solved_at: solvedAtIso,
+        });
+      }
+      if (ledgerEvents.length > 0) {
+        await recordSolveEventsToLedgerDb(studentId, ledgerEvents);
+      }
+    } catch (ledgerErr) {
+      console.warn("Failed to record solve events to ledger:", ledgerErr);
+    }
+
     // 학생 상태 DB 동기화: 시험 완료 상태로 변경
     try {
       await supabase
@@ -836,6 +871,37 @@ export async function PATCH(req: NextRequest) {
     }
 
     await upsertSubmissionDb(submission);
+
+    // 교사 수동 채점 정정 시에도 통합 원장에 동일 event_id 로 반영
+    try {
+      const ansObj = canUpdateHist
+        ? history[targetHistIdx]?.answers?.[questionId]
+        : submission.answers?.[questionId];
+      const driveId = ansObj?.solution_drive_id;
+      if (driveId) {
+        const resolvedRoundTag = canUpdateHist
+          ? history[targetHistIdx]?.set_index !== undefined
+            ? `s${history[targetHistIdx].set_index}r${history[targetHistIdx].set_round || 1}`
+            : `r${history[targetHistIdx].round || 1}`
+          : `r${submission.current_round || 1}`;
+        const solvedAtIso = canUpdateHist
+          ? history[targetHistIdx]?.submitted_at || submission.submitted_at
+          : submission.submitted_at;
+        await recordSolveEventsToLedgerDb(studentId, [
+          {
+            event_id: `sub_${examId}_${resolvedRoundTag}_${questionId}`,
+            source: submission.exam_title?.includes('[학습지]') ? 'worksheet' : 'test',
+            source_title: submission.exam_title || '시험',
+            drive_id: driveId,
+            canonical_key: driveId,
+            is_correct: isCorrect,
+            solved_at: solvedAtIso || nowIso,
+          },
+        ]);
+      }
+    } catch (ledgerErr) {
+      console.warn("Failed to sync manual override to ledger:", ledgerErr);
+    }
 
     return NextResponse.json({
       success: true,

@@ -44,6 +44,7 @@ import ExamManagerMain from './exammgr/main';
 import TestDataManagerMain from './testdatamgr/main';
 import TextbookDataManagerMain from './textbookmgr/main';
 import TextbookPublishManagerMain from './textbookpubmgr/main';
+import TextbookAnalyticsMain from './textbookanalytics/main';
 import ReviewManagerMain from './reviewmgr/main';
 import MonitoringCenterMain from './monitoring/main';
 import LibraryDeepAnalysisMain from './deep-analysis/LibraryDeepAnalysisMain';
@@ -79,6 +80,10 @@ export default function TeacherAdminPage() {
   const [permissionsLoaded, setPermissionsLoaded] = useState<boolean>(false);
   const [permissionToast, setPermissionToast] = useState<string | null>(null);
   const [activeMenu, setActiveMenu] = useState('dashboard');
+  const [analyticsJumpTarget, setAnalyticsJumpTarget] = useState<{
+    studentId: string;
+    bookId?: string;
+  } | null>(null);
   const [pendingGradingCount, setPendingGradingCount] = useState<number>(0);
   const [isNotificationHubOpen, setIsNotificationHubOpen] = useState<boolean>(false);
   const [isStaffModalOpen, setIsStaffModalOpen] = useState<boolean>(false);
@@ -304,6 +309,12 @@ export default function TeacherAdminPage() {
           label: '복습 & 과제 관리', 
           desc: '복습 현황 모니터링, 특별 복습지 배정', 
           icon: <BookOpen size={15} /> 
+        },
+        {
+          id: 'textbookanalytics',
+          label: '학생별 교재 분석',
+          desc: '교재별 5색 바둑판 분석 · 취약 문항 학습지 제작 및 출력',
+          icon: <LayoutDashboard size={15} className="text-indigo-600" />
         },
       ],
     },
@@ -731,7 +742,12 @@ export default function TeacherAdminPage() {
           {/* ✅ 학생 관리 */}
           {activeMenu === 'students' && hasReadAccess(permissions.students) && (
             <div className="w-full h-full bg-white overflow-y-auto">
-              <StudentManagerMain />
+              <StudentManagerMain
+                onOpenStudentAnalytics={(studentId: string) => {
+                  setAnalyticsJumpTarget({ studentId });
+                  navigateToMenu('textbookanalytics');
+                }}
+              />
             </div>
           )}
 
@@ -756,6 +772,17 @@ export default function TeacherAdminPage() {
             </div>
           )}
 
+          {/* ✅ 학생별 교재 분석 (5색 바둑판 히트맵 · 로컬 캐시 · 학습지 제작/출력) */}
+          {activeMenu === 'textbookanalytics' && hasReadAccess(permissions.textbookanalytics) && (
+            <div className="w-full h-full bg-slate-50 overflow-y-auto">
+              <TextbookAnalyticsMain
+                canEdit={hasWriteAccess(permissions.textbookanalytics)}
+                initialStudentId={analyticsJumpTarget?.studentId}
+                initialBookId={analyticsJumpTarget?.bookId}
+              />
+            </div>
+          )}
+
           {/* ✅ 테스트 관리 (시험지 제작 및 배정) */}
           {activeMenu === 'exammgr' && hasReadAccess(permissions.exammgr) && (
             <div className="w-full h-full bg-slate-50 overflow-y-auto">
@@ -766,7 +793,13 @@ export default function TeacherAdminPage() {
           {/* ✅ 교재 생성 및 배정 (DB 기반 맞춤·믹스 교재 발행 및 학년 무관 배정) */}
           {activeMenu === 'textbookpubmgr' && hasReadAccess(permissions.textbookpubmgr) && (
             <div className="w-full h-full bg-slate-50 overflow-y-auto">
-              <TextbookPublishManagerMain canEdit={hasWriteAccess(permissions.textbookpubmgr)} />
+              <TextbookPublishManagerMain
+                canEdit={hasWriteAccess(permissions.textbookpubmgr)}
+                onOpenStudentAnalytics={(studentId: string, bookId?: string) => {
+                  setAnalyticsJumpTarget({ studentId, bookId });
+                  navigateToMenu('textbookanalytics');
+                }}
+              />
             </div>
           )}
 

@@ -36,6 +36,8 @@ export interface PublishedTextbook {
   source_books: PublishedTextbookSourceRef[];
   units: TextbookUnit[];
   items: PublishedTextbookItem[];
+  unit_count?: number;
+  item_count?: number;
   max_depth: number;
   created_at: string;
   updated_at: string;
@@ -57,3 +59,25 @@ export interface SimpleStudentOption {
   name: string;
   grade: string;
 }
+
+export type MasteryTier = 'master' | 'verifying' | 'caution' | 'weak' | 'unsolved';
+
+export interface LedgerSolveEventClient {
+  event_id: string;
+  source: 'test' | 'worksheet' | 'descriptive_grade';
+  source_title: string;
+  drive_id: string;
+  canonical_key: string;
+  is_correct: boolean;
+  solved_at: string;
+}
+
+export interface StudentQuestionStatClient {
+  canonical_key: string;
+  correct_count: number;
+  wrong_count: number;
+  last_is_correct: boolean | null;
+  last_solved_at: string | null;
+  recent_events: LedgerSolveEventClient[];
+}
+

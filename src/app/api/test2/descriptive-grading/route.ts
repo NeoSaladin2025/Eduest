@@ -10,6 +10,7 @@ import {
   getSubmissionByStudentAndExamDb,
   upsertSubmissionDb,
 } from "@/lib/test2DbStore";
+import { recordSolveEventsToLedgerDb } from "@/lib/studentQuestionLedger";
 
 const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -203,6 +204,28 @@ export async function POST(req: NextRequest) {
     submission.pending_count = remainingPending;
 
     await upsertSubmissionDb(submission);
+
+    // 서술형 채점 확정 시 통합 원장 실시간 반영
+    try {
+      const targetAns = submission.answers[question_id];
+      const driveId = targetAns?.solution_drive_id;
+      if (driveId) {
+        const roundTag = `r${submission.current_round || 1}`;
+        await recordSolveEventsToLedgerDb(student_id, [
+          {
+            event_id: `sub_${submission.exam_id}_${roundTag}_${question_id}`,
+            source: matchedExam?.paper_category === 'worksheet' ? 'worksheet' : 'descriptive_grade',
+            source_title: submission.exam_title || matchedExam?.title || '서술형 채점',
+            drive_id: driveId,
+            canonical_key: driveId,
+            is_correct: is_correct,
+            solved_at: submission.submitted_at || new Date().toISOString(),
+          },
+        ]);
+      }
+    } catch (ledgerErr) {
+      console.warn("Failed to sync descriptive grade to ledger:", ledgerErr);
+    }
 
     return NextResponse.json({
       success: true,

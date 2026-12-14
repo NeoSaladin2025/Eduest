@@ -3,7 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { google } from "googleapis";
 import type { TreasureConfig } from "@/app/teacher/exammgr/treasureTypes";
 import { getDisallowedExtraStudentsForPersonalExam, isPersonalOnlyExam } from "@/lib/personalExamLock";
-import { requireMenuPermission } from "@/lib/teacherPermissionServer";
+import { requireAnyMenuPermission, requireMenuPermission } from "@/lib/teacherPermissionServer";
 import {
   getAllExamPapersDb,
   getExamPapersByStudentDb,
@@ -69,6 +69,7 @@ export interface ExamPaper {
   is_wrong_review?: boolean;
   is_special?: boolean;
   is_treasure_hunt?: boolean;
+  paper_category?: 'test' | 'worksheet';
   treasure_config?: TreasureConfig;
   require_proof_image?: boolean;
   enable_lockdown?: boolean;
@@ -139,10 +140,13 @@ function getDriveClient() {
   }
 }
 
-// POST: 신규 시험지 생성
+// POST: 신규 시험지 또는 맞춤 학습지 생성
 export async function POST(req: NextRequest) {
   try {
-    const auth = await requireMenuPermission("exammgr", "write");
+    const auth = await requireAnyMenuPermission([
+      { menuId: "exammgr", required: "write" },
+      { menuId: "textbookanalytics", required: "write" },
+    ]);
     if (!auth.ok) return auth.response;
 
     const body = await req.json();
@@ -155,6 +159,7 @@ export async function POST(req: NextRequest) {
       is_wrong_review, 
       is_special, 
       is_treasure_hunt,
+      paper_category,
       treasure_config,
       require_proof_image, 
       enable_lockdown,
@@ -219,6 +224,7 @@ export async function POST(req: NextRequest) {
       is_wrong_review: !!is_wrong_review,
       is_special: !!is_special,
       is_treasure_hunt: !!is_treasure_hunt || title.trim().startsWith('[보물') || title.trim().includes('보물회수'),
+      paper_category: paper_category === 'worksheet' ? 'worksheet' : 'test',
       treasure_config: treasure_config || undefined,
       require_proof_image: !!require_proof_image,
       enable_lockdown: !!enable_lockdown,
