@@ -7,7 +7,6 @@ import {
   FolderTree,
   Folder,
   FolderOpen,
-  FileText,
   ChevronRight,
   ChevronDown,
   Plus,
@@ -15,26 +14,38 @@ import {
   Edit3,
   CheckSquare,
   Square,
+  MinusSquare,
   ArrowRight,
   ArrowUp,
   ArrowDown,
   Sparkles,
   Loader2,
-  Check,
   Eye,
-  AlertCircle,
   Search,
   Filter,
-  CheckCircle2,
-  RefreshCw,
-  Copy,
-  ExternalLink,
   BookMarked,
   ListPlus,
-  MoveVertical
+  Wand2,
+  Wrench,
+  CheckCircle2,
+  GitBranch,
+  AlertTriangle,
 } from 'lucide-react';
 import { ExamLibraryNode } from '@/lib/examLibraryTree';
-import { Textbook, MajorUnit, MinorUnit, TextbookItem } from '@/lib/textbookTypes';
+import { Textbook, TextbookItem, TextbookUnit } from '@/lib/textbookTypes';
+import {
+  AutoDraftUnit,
+  DeepFolderPolicy,
+  analyzeAutoFolderSelection,
+  compareNamesNatural,
+  findUnitPath,
+  getItemResolvedUnitId,
+  getUnitShortDepthLabel,
+  normalizeTextbookUnits,
+  parseQuestionNum,
+  sortLibraryFiles,
+  sortLibraryFolders,
+} from '@/lib/textbookTreeUtils';
 
 const GRADES = ['중1', '중2', '중3', '고1', '고2', '고3'];
 
@@ -56,19 +67,17 @@ export interface RawFileSelection {
   display_name?: string;
 }
 
-// 파일명에서 가장 마지막 연속된 숫자를 문항 번호로 파싱 (예: "0001.html" -> 1, "10차_05.html" -> 5)
-function parseQuestionNum(fileName: string): number | null {
-  const match = fileName.match(/(\d+)(?:\.[^.]+)?$/);
-  if (match) {
-    const num = parseInt(match[1], 10);
-    return isNaN(num) ? null : num;
-  }
-  return null;
+function getDepthBadgeStyle(depth: number): string {
+  if (depth <= 1) return 'bg-slate-200 text-slate-700';
+  if (depth === 2) return 'bg-indigo-100 text-indigo-700';
+  if (depth === 3) return 'bg-purple-100 text-purple-700';
+  return 'bg-emerald-100 text-emerald-700';
 }
 
 export default function TextbookDataManagerMain() {
-  // 1. 학년 상태
-  const [selectedGrade, setSelectedGrade] = useState<string>('중2');
+  // 1. 학년 및 트랙 모드 상태 (수동 vs 자동 투트랙)
+  const [selectedGrade, setSelectedGrade] = useState<string>('고1');
+  const [builderTrack, setBuilderTrack] = useState<'manual' | 'auto'>('auto');
 
   // 2. 원천 라이브러리 상태
   const [rawTree, setRawTree] = useState<ExamLibraryNode[]>([]);
@@ -76,12 +85,21 @@ export default function TextbookDataManagerMain() {
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(new Set());
   const [searchKeyword, setSearchKeyword] = useState<string>('');
 
-  // 3. 문항 구간 추출기 상태
+  // 3-A. 수동 모드 상태 (구간 추출기 & 개별 파일 체크)
   const [selectedFolderIds, setSelectedFolderIds] = useState<Set<string>>(new Set());
   const [numberRanges, setNumberRanges] = useState<NumberRange[]>([
-    { id: 'default', start: '1', end: '15' }
+    { id: 'default', start: '1', end: '15' },
   ]);
   const [selectedRawFiles, setSelectedRawFiles] = useState<RawFileSelection[]>([]);
+
+  // 3-B. 자동 모드 상태 (연쇄 폴더 체크 + 개별 파일 제외 + 깊이 분석 정책)
+  const [autoSelectedFolderIds, setAutoSelectedFolderIds] = useState<Set<string>>(new Set());
+  const [autoExcludedFileIds, setAutoExcludedFileIds] = useState<Set<string>>(new Set());
+  const [autoDeepPolicy, setAutoDeepPolicy] = useState<DeepFolderPolicy>('cap3');
+  const [autoBookName, setAutoBookName] = useState<string>('');
+  const [isAutoBookNameEdited, setIsAutoBookNameEdited] = useState<boolean>(false);
+  const [autoUseRangeFilter, setAutoUseRangeFilter] = useState<boolean>(false);
+  const [rightAutoView, setRightAutoView] = useState<'preview' | 'saved'>('preview');
 
   // 4. 교재 DB 상태
   const [textbooks, setTextbooks] = useState<Textbook[]>([]);
@@ -89,12 +107,12 @@ export default function TextbookDataManagerMain() {
   const [loadingTextbooks, setLoadingTextbooks] = useState<boolean>(true);
   const [selectedTextbookId, setSelectedTextbookId] = useState<string | null>(null);
 
-  // 5. 현재 매핑 타깃 소단원 상태 (우측에서 선택된 소단원)
-  const [activeTargetMinorId, setActiveTargetMinorId] = useState<string | null>(null);
-  const [activeTargetMajorId, setActiveTargetMajorId] = useState<string | null>(null);
+  // 5. 현재 매핑 타깃 단원 상태 (depth 1~4+ 범용)
+  const [activeTargetUnitId, setActiveTargetUnitId] = useState<string | null>(null);
 
-  // 6. 대단원 접기/펼치기 상태
-  const [collapsedMajorUnits, setCollapsedMajorUnits] = useState<Set<string>>(new Set());
+  // 6. 단원/문항 펼침/접기 상태
+  const [collapsedUnits, setCollapsedUnits] = useState<Set<string>>(new Set());
+  const [expandedItemLists, setExpandedItemLists] = useState<Set<string>>(new Set());
 
   // 7. 진행 상태 플래그
   const [isExtracting, setIsExtracting] = useState<boolean>(false);
@@ -104,19 +122,15 @@ export default function TextbookDataManagerMain() {
   const [isBookModalOpen, setIsBookModalOpen] = useState<boolean>(false);
   const [bookModalMode, setBookModalMode] = useState<'create' | 'edit'>('create');
   const [bookModalName, setBookModalName] = useState<string>('');
-  const [bookModalGrade, setBookModalGrade] = useState<string>('중2');
+  const [bookModalGrade, setBookModalGrade] = useState<string>('고1');
   const [bookModalDesc, setBookModalDesc] = useState<string>('');
 
-  const [isMajorModalOpen, setIsMajorModalOpen] = useState<boolean>(false);
-  const [majorModalMode, setMajorModalMode] = useState<'create' | 'edit'>('create');
-  const [majorModalName, setMajorModalName] = useState<string>('');
-  const [targetMajorForEdit, setTargetMajorForEdit] = useState<MajorUnit | null>(null);
-
-  const [isMinorModalOpen, setIsMinorModalOpen] = useState<boolean>(false);
-  const [minorModalMode, setMinorModalMode] = useState<'create' | 'edit'>('create');
-  const [minorModalName, setMinorModalName] = useState<string>('');
-  const [targetMinorForEdit, setTargetMinorForEdit] = useState<MinorUnit | null>(null);
-  const [parentMajorForMinor, setParentMajorForMinor] = useState<string | null>(null);
+  const [isUnitModalOpen, setIsUnitModalOpen] = useState<boolean>(false);
+  const [unitModalMode, setUnitModalMode] = useState<'create' | 'edit'>('create');
+  const [unitModalName, setUnitModalName] = useState<string>('');
+  const [unitModalParentId, setUnitModalParentId] = useState<string | null>(null);
+  const [unitModalTargetId, setUnitModalTargetId] = useState<string | null>(null);
+  const [unitModalDepthLabel, setUnitModalDepthLabel] = useState<string>('단원');
 
   const [isBatchOutlineOpen, setIsBatchOutlineOpen] = useState<boolean>(false);
   const [batchOutlineText, setBatchOutlineText] = useState<string>('');
@@ -126,7 +140,7 @@ export default function TextbookDataManagerMain() {
   const [previewHtml, setPreviewHtml] = useState<string | null>(null);
   const [previewLoading, setPreviewLoading] = useState<boolean>(false);
 
-  // ── 데이터 로드 함수들 ──
+  // ── 데이터 로드 ──
   const fetchRawLibrary = async (grade: string) => {
     setLoadingRaw(true);
     try {
@@ -134,7 +148,6 @@ export default function TextbookDataManagerMain() {
       const data = await res.json();
       if (data.success && Array.isArray(data.tree)) {
         setRawTree(data.tree);
-        // 기본 1단계 폴더 자동 펼침
         const initialExpanded = new Set<string>();
         data.tree.slice(0, 5).forEach((n: ExamLibraryNode) => initialExpanded.add(n.drive_id));
         setExpandedFolders(initialExpanded);
@@ -149,7 +162,7 @@ export default function TextbookDataManagerMain() {
     }
   };
 
-  const fetchTextbookData = async (grade: string) => {
+  const fetchTextbookData = async (grade: string, preferredBookId?: string) => {
     setLoadingTextbooks(true);
     try {
       const res = await fetch(`/api/textbook/bank?grade=${encodeURIComponent(grade)}`);
@@ -158,24 +171,23 @@ export default function TextbookDataManagerMain() {
         setTextbooks(data.textbooks);
         setAllItems(data.items || []);
 
-        // 현재 선택된 교재 유지 또는 첫 번째 교재 자동 선택
         if (data.textbooks.length > 0) {
-          const matched = data.textbooks.find((t: Textbook) => t.id === selectedTextbookId);
-          const currentBook = matched || data.textbooks[0];
+          const targetId = preferredBookId || selectedTextbookId;
+          const matched = data.textbooks.find((t: Textbook) => t.id === targetId);
+          const currentBook: Textbook = matched || data.textbooks[0];
           setSelectedTextbookId(currentBook.id);
 
-          // 첫 번째 소단원 자동 타깃 선택
-          if (currentBook.major_units?.length > 0) {
-            const firstMaj = currentBook.major_units[0];
-            if (firstMaj.minor_units?.length > 0) {
-              setActiveTargetMajorId(firstMaj.id);
-              setActiveTargetMinorId(firstMaj.minor_units[0].id);
-            }
+          const units = normalizeTextbookUnits(currentBook);
+          if (units.length > 0) {
+            const firstUnit = units[0];
+            const firstLeaf = firstUnit.children?.length > 0 ? firstUnit.children[0] : firstUnit;
+            setActiveTargetUnitId(firstLeaf.id);
+          } else {
+            setActiveTargetUnitId(null);
           }
         } else {
           setSelectedTextbookId(null);
-          setActiveTargetMajorId(null);
-          setActiveTargetMinorId(null);
+          setActiveTargetUnitId(null);
         }
       }
     } catch (e) {
@@ -190,38 +202,33 @@ export default function TextbookDataManagerMain() {
     fetchTextbookData(selectedGrade);
     setSelectedFolderIds(new Set());
     setSelectedRawFiles([]);
+    setAutoSelectedFolderIds(new Set());
+    setAutoExcludedFileIds(new Set());
+    setAutoBookName('');
+    setIsAutoBookNameEdited(false);
   }, [selectedGrade]);
 
-  // 현재 활성 교재
+  // 현재 활성 교재 & 정규화된 N단계 단원 트리
   const currentTextbook = useMemo(() => {
     return textbooks.find((t) => t.id === selectedTextbookId) || null;
   }, [textbooks, selectedTextbookId]);
 
-  // 현재 활성 교재에 수록된 문항들
+  const currentUnits = useMemo<TextbookUnit[]>(() => {
+    if (!currentTextbook) return [];
+    return normalizeTextbookUnits(currentTextbook);
+  }, [currentTextbook]);
+
   const currentTextbookItems = useMemo(() => {
     if (!selectedTextbookId) return [];
     return allItems.filter((i) => i.textbook_id === selectedTextbookId);
   }, [allItems, selectedTextbookId]);
 
-  // 현재 활성 타깃 소단원 정보
-  const activeTargetInfo = useMemo(() => {
-    if (!currentTextbook || !activeTargetMinorId) return null;
-    for (const maj of currentTextbook.major_units || []) {
-      const min = (maj.minor_units || []).find((m) => m.id === activeTargetMinorId);
-      if (min) {
-        return {
-          bookName: currentTextbook.name,
-          majorId: maj.id,
-          majorName: maj.name,
-          minorId: min.id,
-          minorName: min.name,
-        };
-      }
-    }
-    return null;
-  }, [currentTextbook, activeTargetMinorId]);
+  const activeTargetPath = useMemo(() => {
+    if (!activeTargetUnitId || currentUnits.length === 0) return [];
+    return findUnitPath(currentUnits, activeTargetUnitId);
+  }, [currentUnits, activeTargetUnitId]);
 
-  // 원천 트리에서 폴더 맵 구축
+  // 원천 트리 폴더 맵 & 재귀 유틸
   const rawFolderMap = useMemo(() => {
     const map = new Map<string, ExamLibraryNode>();
     function traverse(nodes: ExamLibraryNode[]) {
@@ -236,13 +243,36 @@ export default function TextbookDataManagerMain() {
     return map;
   }, [rawTree]);
 
-  // 폴더별 전체 파일 목록 재귀 수집
+  function getDescendantFolderIds(folderNode: ExamLibraryNode): string[] {
+    const ids = [folderNode.drive_id];
+    (folderNode.subFolders || []).forEach((sub) => {
+      ids.push(...getDescendantFolderIds(sub));
+    });
+    return ids;
+  }
+
+  function getDescendantFileIds(folderNode: ExamLibraryNode): string[] {
+    const ids = (folderNode.files || []).map((f) => f.drive_id);
+    (folderNode.subFolders || []).forEach((sub) => {
+      ids.push(...getDescendantFileIds(sub));
+    });
+    return ids;
+  }
+
+  function countRecursiveFiles(folderNode: ExamLibraryNode): number {
+    let count = folderNode.files?.length || 0;
+    (folderNode.subFolders || []).forEach((sub) => {
+      count += countRecursiveFiles(sub);
+    });
+    return count;
+  }
+
   function getAllFilesInFolder(folderNode: ExamLibraryNode, currentPath: string = ''): RawFileSelection[] {
     const list: RawFileSelection[] = [];
     const thisPath = currentPath ? `${currentPath} > ${folderNode.name}` : folderNode.name;
 
     if (folderNode.files) {
-      folderNode.files.forEach((f) => {
+      sortLibraryFiles(folderNode.files).forEach((f) => {
         list.push({
           drive_id: f.drive_id,
           name: f.name,
@@ -257,14 +287,24 @@ export default function TextbookDataManagerMain() {
     }
 
     if (folderNode.subFolders) {
-      folderNode.subFolders.forEach((sub) => {
+      sortLibraryFolders(folderNode.subFolders).forEach((sub) => {
         list.push(...getAllFilesInFolder(sub, thisPath));
       });
     }
     return list;
   }
 
-  // 구간 일괄 추출기에 의해 매칭된 문항 목록
+  // 파싱된 번호 구간
+  const parsedNumberRanges = useMemo(() => {
+    return numberRanges
+      .map((r) => ({
+        start: parseInt(r.start, 10),
+        end: parseInt(r.end, 10),
+      }))
+      .filter((r) => !isNaN(r.start) && !isNaN(r.end) && r.start <= r.end);
+  }, [numberRanges]);
+
+  // ── 수동 모드: 구간 일괄 추출 매칭 문항 ──
   const matchedItemsFromRanges = useMemo(() => {
     if (selectedFolderIds.size === 0) return [];
 
@@ -276,51 +316,146 @@ export default function TextbookDataManagerMain() {
       }
     });
 
-    const parsedRanges = numberRanges
-      .map((r) => ({
-        start: parseInt(r.start, 10),
-        end: parseInt(r.end, 10),
-      }))
-      .filter((r) => !isNaN(r.start) && !isNaN(r.end) && r.start <= r.end);
-
-    if (parsedRanges.length === 0) {
-      return candidateFiles;
-    }
+    if (parsedNumberRanges.length === 0) return candidateFiles;
 
     return candidateFiles.filter((file) => {
       const num = file.question_number;
       if (num === null || num === undefined) return true;
-      return parsedRanges.some((rng) => num >= rng.start && num <= rng.end);
+      return parsedNumberRanges.some((rng) => num >= rng.start && num <= rng.end);
     });
-  }, [selectedFolderIds, numberRanges, rawFolderMap]);
+  }, [selectedFolderIds, parsedNumberRanges, rawFolderMap]);
 
-  // ── 구간 추가 및 수정 ──
+  // ── 자동 모드: 원천 폴더 구조 실시간 분석 ──
+  const autoAnalysis = useMemo(() => {
+    if (builderTrack !== 'auto' || autoSelectedFolderIds.size === 0) return null;
+    return analyzeAutoFolderSelection({
+      rawTree,
+      selectedFolderIds: autoSelectedFolderIds,
+      excludedFileIds: autoExcludedFileIds,
+      selectedGrade,
+      policy: autoDeepPolicy,
+      numberRanges: autoUseRangeFilter ? parsedNumberRanges : undefined,
+    });
+  }, [
+    builderTrack,
+    rawTree,
+    autoSelectedFolderIds,
+    autoExcludedFileIds,
+    selectedGrade,
+    autoDeepPolicy,
+    autoUseRangeFilter,
+    parsedNumberRanges,
+  ]);
+
+  useEffect(() => {
+    if (autoAnalysis && !isAutoBookNameEdited) {
+      setAutoBookName(autoAnalysis.suggestedBookName);
+    }
+    if (!autoAnalysis && !isAutoBookNameEdited) {
+      setAutoBookName('');
+    }
+  }, [autoAnalysis, isAutoBookNameEdited]);
+
+  // 자동 선택 시 오른쪽 미리보기 자동 표시
+  useEffect(() => {
+    if (builderTrack === 'auto' && autoSelectedFolderIds.size > 0) {
+      setRightAutoView('preview');
+    }
+  }, [builderTrack, autoSelectedFolderIds.size]);
+
+  // ── 구간 추가/수정 ──
   const addNumberRange = () => {
-    setNumberRanges((prev) => [
-      ...prev,
-      { id: `range_${Date.now()}`, start: '', end: '' }
-    ]);
+    setNumberRanges((prev) => [...prev, { id: `range_${Date.now()}`, start: '', end: '' }]);
   };
 
   const updateNumberRange = (id: string, field: 'start' | 'end', value: string) => {
-    setNumberRanges((prev) =>
-      prev.map((r) => (r.id === id ? { ...r, [field]: value } : r))
-    );
+    setNumberRanges((prev) => prev.map((r) => (r.id === id ? { ...r, [field]: value } : r)));
   };
 
   const removeNumberRange = (id: string) => {
     setNumberRanges((prev) => prev.filter((r) => r.id !== id));
   };
 
-  // ── 폴더 체크 토글 ──
-  const toggleFolderSelection = (folderId: string) => {
+  // ── 수동 모드 폴더 체크 ──
+  const toggleManualFolderSelection = (folderId: string) => {
     setSelectedFolderIds((prev) => {
       const next = new Set(prev);
-      if (next.has(folderId)) {
-        next.delete(folderId);
-      } else {
-        next.add(folderId);
-      }
+      if (next.has(folderId)) next.delete(folderId);
+      else next.add(folderId);
+      return next;
+    });
+  };
+
+  // ── 자동 모드 폴더 연쇄 체크 (1클릭 전체 선택 + 개별 해제) ──
+  const getAutoFolderCheckState = (folderNode: ExamLibraryNode): 'checked' | 'partial' | 'unchecked' => {
+    const descFolderIds = getDescendantFolderIds(folderNode);
+    const checkedFolderCount = descFolderIds.filter((id) => autoSelectedFolderIds.has(id)).length;
+    if (checkedFolderCount === 0) return 'unchecked';
+    if (checkedFolderCount < descFolderIds.length) return 'partial';
+
+    const descFileIds = getDescendantFileIds(folderNode);
+    const hasExcludedFile = descFileIds.some((id) => autoExcludedFileIds.has(id));
+    return hasExcludedFile ? 'partial' : 'checked';
+  };
+
+  const toggleAutoFolderCascade = (folderNode: ExamLibraryNode) => {
+    const state = getAutoFolderCheckState(folderNode);
+    const descFolderIds = getDescendantFolderIds(folderNode);
+    const descFileIds = getDescendantFileIds(folderNode);
+
+    if (state === 'checked') {
+      // 전체 해제
+      setAutoSelectedFolderIds((prev) => {
+        const next = new Set(prev);
+        descFolderIds.forEach((id) => next.delete(id));
+        return next;
+      });
+    } else {
+      // 미선택 또는 부분선택 -> 하위 폴더/파일 모두 일괄 선택 & 제외 초기화
+      setAutoSelectedFolderIds((prev) => {
+        const next = new Set(prev);
+        descFolderIds.forEach((id) => next.add(id));
+        return next;
+      });
+      setAutoExcludedFileIds((prev) => {
+        const next = new Set(prev);
+        descFileIds.forEach((id) => next.delete(id));
+        return next;
+      });
+      // 선택된 루트가 펼쳐져 있지 않다면 1단계만 살짝 펼쳐 구조를 바로 보여줌
+      setExpandedFolders((prev) => {
+        const next = new Set(prev);
+        next.add(folderNode.drive_id);
+        return next;
+      });
+    }
+  };
+
+  const toggleAutoFileExclude = (fileId: string, parentFolderId: string) => {
+    if (!autoSelectedFolderIds.has(parentFolderId)) {
+      // 아직 미체크된 폴더 안의 파일 클릭 시: 해당 폴더를 켜고, 형제 파일들을 제외 처리해 해당 파일만 선택
+      const folder = rawFolderMap.get(parentFolderId);
+      if (!folder) return;
+      setAutoSelectedFolderIds((prev) => {
+        const next = new Set(prev);
+        next.add(parentFolderId);
+        return next;
+      });
+      setAutoExcludedFileIds((prev) => {
+        const next = new Set(prev);
+        (folder.files || []).forEach((f) => {
+          if (f.drive_id !== fileId) next.add(f.drive_id);
+          else next.delete(f.drive_id);
+        });
+        return next;
+      });
+      return;
+    }
+
+    setAutoExcludedFileIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(fileId)) next.delete(fileId);
+      else next.add(fileId);
       return next;
     });
   };
@@ -328,60 +463,99 @@ export default function TextbookDataManagerMain() {
   const handleSelectAllFolders = () => {
     const allIds = new Set<string>();
     rawFolderMap.forEach((_, id) => allIds.add(id));
-    setSelectedFolderIds(allIds);
+    if (builderTrack === 'auto') {
+      setAutoSelectedFolderIds(allIds);
+      setAutoExcludedFileIds(new Set());
+    } else {
+      setSelectedFolderIds(allIds);
+    }
   };
 
   const handleDeselectAllFolders = () => {
-    setSelectedFolderIds(new Set());
+    if (builderTrack === 'auto') {
+      setAutoSelectedFolderIds(new Set());
+      setAutoExcludedFileIds(new Set());
+      setIsAutoBookNameEdited(false);
+    } else {
+      setSelectedFolderIds(new Set());
+    }
   };
 
-  // ── 원천 수동 문항 체크 ──
+  // ── 수동 문항 체크 ──
   const toggleRawFileSelection = (fileNode: ExamLibraryNode, folderNode: ExamLibraryNode, folderPath: string) => {
     setSelectedRawFiles((prev) => {
       const exists = prev.some((f) => f.drive_id === fileNode.drive_id);
       if (exists) {
         return prev.filter((f) => f.drive_id !== fileNode.drive_id);
-      } else {
-        return [
-          ...prev,
-          {
-            drive_id: fileNode.drive_id,
-            name: fileNode.name,
-            grade: fileNode.grade || selectedGrade,
-            question_image_drive_id: fileNode.question_image_drive_id,
-            folder_id: folderNode.drive_id,
-            folder_name: folderNode.name,
-            folder_path: folderPath,
-            question_number: parseQuestionNum(fileNode.name),
-          },
-        ];
       }
+      return [
+        ...prev,
+        {
+          drive_id: fileNode.drive_id,
+          name: fileNode.name,
+          grade: fileNode.grade || selectedGrade,
+          question_image_drive_id: fileNode.question_image_drive_id,
+          folder_id: folderNode.drive_id,
+          folder_name: folderNode.name,
+          folder_path: folderPath,
+          question_number: parseQuestionNum(fileNode.name),
+        },
+      ];
     });
   };
 
-  // ── 문항 미리보기 ──
-  const handlePreviewFile = async (driveId: string) => {
-    setPreviewFileId(driveId);
-    setPreviewLoading(true);
-    setPreviewHtml(null);
+  // ── 자동 모드: 새 교재 DB 일괄 생성 실행 ──
+  const handleAutoCreateTextbook = async () => {
+    if (!autoAnalysis || autoAnalysis.units.length === 0) {
+      alert('좌측 원천 라이브러리에서 교재로 만들 폴더를 선택해주세요.');
+      return;
+    }
+    const finalName = autoBookName.trim() || autoAnalysis.suggestedBookName;
+    if (!finalName) {
+      alert('생성할 교재명을 입력해주세요.');
+      return;
+    }
 
+    setIsExtracting(true);
     try {
-      const res = await fetch(`/api/drive/library/file?fileId=${encodeURIComponent(driveId)}&type=html`);
+      const res = await fetch('/api/textbook/bank', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'create_textbook_from_tree',
+          name: finalName,
+          grade: selectedGrade,
+          description: `원천 폴더(${autoAnalysis.rootFolderName || ''}) 자동 구축 · 최대 ${autoAnalysis.appliedPolicy === 'cap3' && autoAnalysis.hasDeepSubfolders ? 3 : autoAnalysis.detectedMaxDepth}단계`,
+          sourceRootFolderId: autoAnalysis.rootFolderId,
+          sourceRootFolderName: autoAnalysis.rootFolderName,
+          units: autoAnalysis.units,
+        }),
+      });
       const data = await res.json();
-      if (data.success && data.data) {
-        setPreviewHtml(data.data);
+      if (data.success && data.textbook) {
+        alert(
+          `✅ '${finalName}' 교재 DB가 자동 생성되었습니다!\n(총 ${data.unitCount}개 단원 · ${data.addedItemCount}문항 수록)`
+        );
+        await fetchTextbookData(selectedGrade, data.textbook.id);
+        setRightAutoView('saved');
+        setAutoSelectedFolderIds(new Set());
+        setAutoExcludedFileIds(new Set());
+        setIsAutoBookNameEdited(false);
+      } else {
+        alert(data.error || '자동 교재 DB 생성에 실패했습니다.');
       }
     } catch (e) {
-      console.error('Preview error:', e);
+      console.error('자동 생성 오류:', e);
+      alert('네트워크 오류가 발생했습니다.');
     } finally {
-      setPreviewLoading(false);
+      setIsExtracting(false);
     }
   };
 
-  // ── 일괄 추출기 문항 타깃 소단원에 담기 ──
-  const handleExtractToActiveMinor = async () => {
-    if (!currentTextbook || !activeTargetMajorId || !activeTargetMinorId) {
-      alert('문제를 담을 타깃 소단원을 먼저 선택해주세요!');
+  // ── 수동 모드: 타깃 단원에 문항 담기 ──
+  const handleExtractToActiveUnit = async () => {
+    if (!currentTextbook || !activeTargetUnitId) {
+      alert('문제를 담을 타깃 단원을 우측에서 먼저 선택해주세요!');
       return;
     }
     if (matchedItemsFromRanges.length === 0) {
@@ -396,20 +570,20 @@ export default function TextbookDataManagerMain() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           textbookId: currentTextbook.id,
-          majorUnitId: activeTargetMajorId,
-          minorUnitId: activeTargetMinorId,
+          unitId: activeTargetUnitId,
           items: matchedItemsFromRanges,
         }),
       });
       const data = await res.json();
       if (data.success) {
-        alert(`성공! [${activeTargetInfo?.minorName}]에 ${data.addedCount}개 문항이 담겼습니다.`);
-        await fetchTextbookData(selectedGrade);
+        const targetName = activeTargetPath[activeTargetPath.length - 1]?.name || '선택 단원';
+        alert(`성공! [${targetName}]에 ${data.addedCount}개 문항이 담겼습니다.`);
+        await fetchTextbookData(selectedGrade, currentTextbook.id);
         setSelectedFolderIds(new Set());
       } else {
         alert(data.error || '문항 담기에 실패했습니다.');
       }
-    } catch (e: any) {
+    } catch (e) {
       console.error('담기 실패:', e);
       alert('네트워크 오류가 발생했습니다.');
     } finally {
@@ -417,10 +591,9 @@ export default function TextbookDataManagerMain() {
     }
   };
 
-  // ── 수동 선택 문항 타깃 소단원에 담기 ──
-  const handleAddManualSelectedToMinor = async () => {
-    if (!currentTextbook || !activeTargetMajorId || !activeTargetMinorId) {
-      alert('문제를 담을 타깃 소단원을 먼저 선택해주세요!');
+  const handleAddManualSelectedToUnit = async () => {
+    if (!currentTextbook || !activeTargetUnitId) {
+      alert('문제를 담을 타깃 단원을 우측에서 먼저 선택해주세요!');
       return;
     }
     if (selectedRawFiles.length === 0) return;
@@ -432,15 +605,15 @@ export default function TextbookDataManagerMain() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           textbookId: currentTextbook.id,
-          majorUnitId: activeTargetMajorId,
-          minorUnitId: activeTargetMinorId,
+          unitId: activeTargetUnitId,
           items: selectedRawFiles,
         }),
       });
       const data = await res.json();
       if (data.success) {
-        alert(`선택된 ${data.addedCount}개 문항이 [${activeTargetInfo?.minorName}]에 담겼습니다.`);
-        await fetchTextbookData(selectedGrade);
+        const targetName = activeTargetPath[activeTargetPath.length - 1]?.name || '선택 단원';
+        alert(`선택된 ${data.addedCount}개 문항이 [${targetName}]에 담겼습니다.`);
+        await fetchTextbookData(selectedGrade, currentTextbook.id);
         setSelectedRawFiles([]);
       } else {
         alert(data.error || '문항 담기 실패');
@@ -453,7 +626,23 @@ export default function TextbookDataManagerMain() {
     }
   };
 
-  // ── 교재 생성 / 수정 모달 핸들러 ──
+  // ── 문항 미리보기 ──
+  const handlePreviewFile = async (driveId: string) => {
+    setPreviewFileId(driveId);
+    setPreviewLoading(true);
+    setPreviewHtml(null);
+    try {
+      const res = await fetch(`/api/drive/library/file?fileId=${encodeURIComponent(driveId)}&type=html`);
+      const data = await res.json();
+      if (data.success && data.data) setPreviewHtml(data.data);
+    } catch (e) {
+      console.error('Preview error:', e);
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  // ── 교재 생성 / 수정 / 삭제 ──
   const handleSaveBookModal = async () => {
     if (!bookModalName.trim()) {
       alert('교재명을 입력해주세요.');
@@ -476,8 +665,8 @@ export default function TextbookDataManagerMain() {
         const data = await res.json();
         if (data.success) {
           setIsBookModalOpen(false);
-          await fetchTextbookData(selectedGrade);
-          setSelectedTextbookId(data.textbook.id);
+          setRightAutoView('saved');
+          await fetchTextbookData(selectedGrade, data.textbook.id);
         } else {
           alert(data.error || '교재 생성 실패');
         }
@@ -496,7 +685,7 @@ export default function TextbookDataManagerMain() {
         const data = await res.json();
         if (data.success) {
           setIsBookModalOpen(false);
-          await fetchTextbookData(selectedGrade);
+          await fetchTextbookData(selectedGrade, currentTextbook.id);
         } else {
           alert(data.error || '교재 수정 실패');
         }
@@ -509,7 +698,6 @@ export default function TextbookDataManagerMain() {
     }
   };
 
-  // ── 교재 삭제 ──
   const handleDeleteTextbook = async () => {
     if (!currentTextbook) return;
     if (!confirm(`정말 '${currentTextbook.name}' 교재를 삭제하시겠습니까?\n수록된 모든 단원과 배치 문항도 함께 삭제됩니다.`)) {
@@ -538,244 +726,111 @@ export default function TextbookDataManagerMain() {
     }
   };
 
-  // ── 대단원 추가 / 수정 ──
-  const handleSaveMajorModal = async () => {
-    if (!currentTextbook || !majorModalName.trim()) return;
-
+  // ── 범용 N단계 단원 CRUD ──
+  const handleSaveUnitModal = async () => {
+    if (!currentTextbook || !unitModalName.trim()) return;
     setActionLoading(true);
     try {
-      if (majorModalMode === 'create') {
+      if (unitModalMode === 'create') {
         const res = await fetch('/api/textbook/bank', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            action: 'add_major_unit',
+            action: 'add_unit',
             textbookId: currentTextbook.id,
-            name: majorModalName.trim(),
+            parentUnitId: unitModalParentId,
+            name: unitModalName.trim(),
           }),
         });
         const data = await res.json();
         if (data.success) {
-          setIsMajorModalOpen(false);
-          await fetchTextbookData(selectedGrade);
+          setIsUnitModalOpen(false);
+          await fetchTextbookData(selectedGrade, currentTextbook.id);
+          if (data.unit?.id) setActiveTargetUnitId(data.unit.id);
         }
-      } else if (majorModalMode === 'edit' && targetMajorForEdit) {
+      } else if (unitModalMode === 'edit' && unitModalTargetId) {
         const res = await fetch('/api/textbook/bank', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            action: 'update_major_unit',
+            action: 'update_unit',
             textbookId: currentTextbook.id,
-            majorUnitId: targetMajorForEdit.id,
-            name: majorModalName.trim(),
+            unitId: unitModalTargetId,
+            name: unitModalName.trim(),
           }),
         });
         const data = await res.json();
         if (data.success) {
-          setIsMajorModalOpen(false);
-          await fetchTextbookData(selectedGrade);
+          setIsUnitModalOpen(false);
+          await fetchTextbookData(selectedGrade, currentTextbook.id);
         }
       }
     } catch (e) {
-      console.error('대단원 저장 실패:', e);
+      console.error('단원 저장 실패:', e);
     } finally {
       setActionLoading(false);
     }
   };
 
-  // ── 대단원 삭제 ──
-  const handleDeleteMajorUnit = async (maj: MajorUnit) => {
+  const handleDeleteUnit = async (unit: TextbookUnit) => {
     if (!currentTextbook) return;
-    if (!confirm(`'${maj.name}' 대단원을 삭제하시겠습니까?\n하위 소단원 및 배정된 문항이 모두 삭제됩니다.`)) return;
-
+    if (!confirm(`'${unit.code} ${unit.name}' 단원을 삭제하시겠습니까?\n하위 단원 및 배정된 문항이 모두 삭제됩니다.`)) return;
     try {
       const res = await fetch('/api/textbook/bank', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          action: 'delete_major_unit',
+          action: 'delete_unit',
           textbookId: currentTextbook.id,
-          majorUnitId: maj.id,
+          unitId: unit.id,
         }),
       });
       const data = await res.json();
       if (data.success) {
-        await fetchTextbookData(selectedGrade);
+        if (activeTargetUnitId === unit.id) setActiveTargetUnitId(null);
+        await fetchTextbookData(selectedGrade, currentTextbook.id);
       }
     } catch (e) {
-      console.error('대단원 삭제 실패:', e);
+      console.error('단원 삭제 실패:', e);
     }
   };
 
-  // ── 대단원 순서 변경 ──
-  const handleMoveMajorUnit = async (majId: string, direction: 'up' | 'down') => {
+  const handleMoveUnit = async (unitId: string, direction: 'up' | 'down') => {
     if (!currentTextbook) return;
-    const units = [...(currentTextbook.major_units || [])];
-    const idx = units.findIndex((m) => m.id === majId);
-    if (idx === -1) return;
-
-    const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
-    if (targetIdx < 0 || targetIdx >= units.length) return;
-
-    const temp = units[idx];
-    units[idx] = units[targetIdx];
-    units[targetIdx] = temp;
-
-    const orderedIds = units.map((u) => u.id);
-
     try {
       const res = await fetch('/api/textbook/bank', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          action: 'reorder_major_units',
+          action: 'move_unit',
           textbookId: currentTextbook.id,
-          orderedMajorUnitIds: orderedIds,
+          unitId,
+          direction,
         }),
       });
       const data = await res.json();
       if (data.success) {
-        await fetchTextbookData(selectedGrade);
+        await fetchTextbookData(selectedGrade, currentTextbook.id);
       }
     } catch (e) {
-      console.error('대단원 이동 실패:', e);
+      console.error('단원 순서 이동 실패:', e);
     }
   };
 
-  // ── 소단원 추가 / 수정 ──
-  const handleSaveMinorModal = async () => {
-    if (!currentTextbook || !minorModalName.trim()) return;
-
-    setActionLoading(true);
-    try {
-      if (minorModalMode === 'create' && parentMajorForMinor) {
-        const res = await fetch('/api/textbook/bank', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            action: 'add_minor_unit',
-            textbookId: currentTextbook.id,
-            majorUnitId: parentMajorForMinor,
-            name: minorModalName.trim(),
-          }),
-        });
-        const data = await res.json();
-        if (data.success) {
-          setIsMinorModalOpen(false);
-          await fetchTextbookData(selectedGrade);
-          setActiveTargetMajorId(parentMajorForMinor);
-          setActiveTargetMinorId(data.minorUnit.id);
-        }
-      } else if (minorModalMode === 'edit' && targetMinorForEdit && parentMajorForMinor) {
-        const res = await fetch('/api/textbook/bank', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            action: 'update_minor_unit',
-            textbookId: currentTextbook.id,
-            majorUnitId: parentMajorForMinor,
-            minorUnitId: targetMinorForEdit.id,
-            name: minorModalName.trim(),
-          }),
-        });
-        const data = await res.json();
-        if (data.success) {
-          setIsMinorModalOpen(false);
-          await fetchTextbookData(selectedGrade);
-        }
-      }
-    } catch (e) {
-      console.error('소단원 저장 실패:', e);
-    } finally {
-      setActionLoading(false);
-    }
-  };
-
-  // ── 소단원 삭제 ──
-  const handleDeleteMinorUnit = async (majorId: string, min: MinorUnit) => {
+  const handleMoveItemInUnit = async (unitId: string, itemId: string, direction: 'up' | 'down') => {
     if (!currentTextbook) return;
-    if (!confirm(`'${min.name}' 소단원을 삭제하시겠습니까?\n수록된 문항도 함께 삭제됩니다.`)) return;
-
-    try {
-      const res = await fetch('/api/textbook/bank', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'delete_minor_unit',
-          textbookId: currentTextbook.id,
-          majorUnitId: majorId,
-          minorUnitId: min.id,
-        }),
-      });
-      const data = await res.json();
-      if (data.success) {
-        if (activeTargetMinorId === min.id) {
-          setActiveTargetMinorId(null);
-        }
-        await fetchTextbookData(selectedGrade);
-      }
-    } catch (e) {
-      console.error('소단원 삭제 실패:', e);
-    }
-  };
-
-  // ── 소단원 순서 변경 ──
-  const handleMoveMinorUnit = async (majorId: string, minorId: string, direction: 'up' | 'down') => {
-    if (!currentTextbook) return;
-    const maj = (currentTextbook.major_units || []).find((m) => m.id === majorId);
-    if (!maj) return;
-
-    const minors = [...(maj.minor_units || [])];
-    const idx = minors.findIndex((m) => m.id === minorId);
-    if (idx === -1) return;
-
-    const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
-    if (targetIdx < 0 || targetIdx >= minors.length) return;
-
-    const temp = minors[idx];
-    minors[idx] = minors[targetIdx];
-    minors[targetIdx] = temp;
-
-    const orderedIds = minors.map((m) => m.id);
-
-    try {
-      const res = await fetch('/api/textbook/bank', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'reorder_minor_units',
-          textbookId: currentTextbook.id,
-          majorUnitId: majorId,
-          orderedMinorUnitIds: orderedIds,
-        }),
-      });
-      const data = await res.json();
-      if (data.success) {
-        await fetchTextbookData(selectedGrade);
-      }
-    } catch (e) {
-      console.error('소단원 이동 실패:', e);
-    }
-  };
-
-  // ── 소단원 내 문항 순서 변경 (위/아래) ──
-  const handleMoveItemInMinor = async (minorId: string, itemId: string, direction: 'up' | 'down') => {
-    if (!currentTextbook) return;
-    const minorItems = currentTextbookItems
-      .filter((i) => i.minor_unit_id === minorId)
+    const unitItems = currentTextbookItems
+      .filter((i) => getItemResolvedUnitId(i) === unitId)
       .sort((a, b) => (a.order_index || 0) - (b.order_index || 0));
 
-    const idx = minorItems.findIndex((i) => i.id === itemId);
+    const idx = unitItems.findIndex((i) => i.id === itemId);
     if (idx === -1) return;
-
     const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
-    if (targetIdx < 0 || targetIdx >= minorItems.length) return;
+    if (targetIdx < 0 || targetIdx >= unitItems.length) return;
 
-    const temp = minorItems[idx];
-    minorItems[idx] = minorItems[targetIdx];
-    minorItems[targetIdx] = temp;
-
-    const orderedIds = minorItems.map((i) => i.id);
+    const temp = unitItems[idx];
+    unitItems[idx] = unitItems[targetIdx];
+    unitItems[targetIdx] = temp;
 
     try {
       const res = await fetch('/api/textbook/bank', {
@@ -784,65 +839,60 @@ export default function TextbookDataManagerMain() {
         body: JSON.stringify({
           action: 'reorder_items',
           textbookId: currentTextbook.id,
-          minorUnitId: minorId,
-          orderedItemIds: orderedIds,
+          unitId,
+          orderedItemIds: unitItems.map((i) => i.id),
         }),
       });
       const data = await res.json();
-      if (data.success) {
-        setAllItems(data.items);
-      }
+      if (data.success) setAllItems(data.items);
     } catch (e) {
       console.error('문항 순서 이동 실패:', e);
     }
   };
 
-  // ── 소단원 내 개별 문항 삭제 ──
   const handleDeleteItem = async (itemId: string) => {
     if (!confirm('이 문항을 교재에서 제외하시겠습니까?')) return;
-
     try {
       const res = await fetch('/api/textbook/bank', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'delete_item',
-          itemId,
-        }),
+        body: JSON.stringify({ action: 'delete_item', itemId }),
       });
       const data = await res.json();
-      if (data.success) {
-        setAllItems(data.items);
-      }
+      if (data.success) setAllItems(data.items);
     } catch (e) {
       console.error('문항 삭제 실패:', e);
     }
   };
 
-  // ── 텍스트 목차 일괄 파싱 생성 ──
+  // ── 텍스트 목차 일괄 파싱 생성 (수동 보조 기능) ──
   const handleParseAndApplyOutline = async () => {
     if (!currentTextbook || !batchOutlineText.trim()) return;
 
-    // 간단하고 직관적인 목차 파서:
-    // "1. 대단원명" 또는 "Ⅰ. 대단원명" -> 대단원
-    // "  - 01. 소단원" 또는 "  1) 소단원" -> 소단원
     const lines = batchOutlineText.split('\n').map((l) => l.trimEnd()).filter(Boolean);
     const parsedUnits: { name: string; minor_units: { name: string }[] }[] = [];
-
     let currentMajor: { name: string; minor_units: { name: string }[] } | null = null;
 
     lines.forEach((line) => {
       const trimmed = line.trim();
-      const isIndented = line.startsWith(' ') || line.startsWith('\t') || line.startsWith('-') || line.startsWith('・');
+      const isIndented =
+        line.startsWith(' ') || line.startsWith('\t') || line.startsWith('-') || line.startsWith('・');
 
-      if (!isIndented && (trimmed.startsWith('Ⅰ') || trimmed.startsWith('Ⅱ') || trimmed.startsWith('Ⅲ') || trimmed.startsWith('Ⅳ') || trimmed.match(/^[0-9]+단원/) || trimmed.match(/^[0-9]+\./))) {
+      if (
+        !isIndented &&
+        (trimmed.startsWith('Ⅰ') ||
+          trimmed.startsWith('Ⅱ') ||
+          trimmed.startsWith('Ⅲ') ||
+          trimmed.startsWith('Ⅳ') ||
+          trimmed.match(/^[0-9]+단원/) ||
+          trimmed.match(/^[0-9]+\./))
+      ) {
         currentMajor = { name: trimmed, minor_units: [] };
         parsedUnits.push(currentMajor);
       } else if (currentMajor) {
         const cleanName = trimmed.replace(/^[-・*]\s*/, '');
         currentMajor.minor_units.push({ name: cleanName });
       } else {
-        // 대단원 없이 나온 경우 자동 대단원 생성
         currentMajor = { name: 'Ⅰ. 기본 단원', minor_units: [{ name: trimmed }] };
         parsedUnits.push(currentMajor);
       }
@@ -855,39 +905,37 @@ export default function TextbookDataManagerMain() {
 
     setActionLoading(true);
     try {
-      // 순차적으로 대단원 & 소단원 생성
       for (const maj of parsedUnits) {
         const majRes = await fetch('/api/textbook/bank', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            action: 'add_major_unit',
+            action: 'add_unit',
             textbookId: currentTextbook.id,
+            parentUnitId: null,
             name: maj.name,
           }),
         });
         const majData = await majRes.json();
-        if (majData.success && majData.majorUnit) {
-          const newMajId = majData.majorUnit.id;
+        if (majData.success && majData.unit) {
           for (const min of maj.minor_units) {
             await fetch('/api/textbook/bank', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
-                action: 'add_minor_unit',
+                action: 'add_unit',
                 textbookId: currentTextbook.id,
-                majorUnitId: newMajId,
+                parentUnitId: majData.unit.id,
                 name: min.name,
               }),
             });
           }
         }
       }
-
       alert('목차가 성공적으로 생성되었습니다!');
       setIsBatchOutlineOpen(false);
       setBatchOutlineText('');
-      await fetchTextbookData(selectedGrade);
+      await fetchTextbookData(selectedGrade, currentTextbook.id);
     } catch (e) {
       console.error('목차 일괄 생성 실패:', e);
       alert('목차 생성 중 오류가 발생했습니다.');
@@ -896,187 +944,549 @@ export default function TextbookDataManagerMain() {
     }
   };
 
+  // 검색 키워드 하위 재귀 매칭 체크
+  function nodeMatchesKeyword(node: ExamLibraryNode, kw: string): boolean {
+    if (!kw) return true;
+    const lower = kw.toLowerCase();
+    if (node.name.toLowerCase().includes(lower)) return true;
+    if (node.files?.some((f) => f.name.toLowerCase().includes(lower))) return true;
+    if (node.subFolders?.some((sf) => nodeMatchesKeyword(sf, kw))) return true;
+    return false;
+  }
+
   // ── 좌측 원천 라이브러리 재귀 렌더러 ──
   const renderRawTree = (nodes: ExamLibraryNode[], depth: number = 0, parentPath: string = '') => {
+    const sortedFolders = sortLibraryFolders(nodes.filter((n) => n.type === 'folder'));
+
     return (
       <div className={`space-y-1 ${depth > 0 ? 'ml-3 pl-2.5 border-l border-slate-200' : ''}`}>
-        {nodes.map((node) => {
-          const isFolder = node.type === 'folder';
+        {sortedFolders.map((node) => {
+          if (searchKeyword.trim() && !nodeMatchesKeyword(node, searchKeyword.trim())) {
+            return null;
+          }
+
           const currentPath = parentPath ? `${parentPath} > ${node.name}` : node.name;
+          const isExpanded = expandedFolders.has(node.drive_id);
+          const hasChildren =
+            (node.subFolders && node.subFolders.length > 0) || (node.files && node.files.length > 0);
+          const recursiveCount = countRecursiveFiles(node);
 
-          if (isFolder) {
-            const isExpanded = expandedFolders.has(node.drive_id);
-            const isFolderChecked = selectedFolderIds.has(node.drive_id);
-            const hasChildren = (node.subFolders && node.subFolders.length > 0) || (node.files && node.files.length > 0);
+          const autoState = builderTrack === 'auto' ? getAutoFolderCheckState(node) : 'unchecked';
+          const isManualChecked = builderTrack === 'manual' && selectedFolderIds.has(node.drive_id);
+          const isHighlighted =
+            builderTrack === 'auto' ? autoState !== 'unchecked' : isManualChecked;
 
-            // 검색 필터링
-            if (searchKeyword.trim()) {
-              const kw = searchKeyword.toLowerCase();
-              const hasMatchingFile = node.files?.some((f) => f.name.toLowerCase().includes(kw));
-              const matchFolderName = node.name.toLowerCase().includes(kw);
-              if (!hasMatchingFile && !matchFolderName) return null;
-            }
+          return (
+            <div key={node.drive_id} className="text-xs">
+              <div
+                className={`flex items-center justify-between p-1.5 rounded-xl transition-all cursor-pointer select-none group ${
+                  isHighlighted
+                    ? 'bg-indigo-50/90 text-indigo-900 font-black border border-indigo-200 shadow-2xs'
+                    : 'hover:bg-slate-100 text-slate-700 font-bold border border-transparent'
+                }`}
+                onClick={() => {
+                  setExpandedFolders((prev) => {
+                    const next = new Set(prev);
+                    if (next.has(node.drive_id)) next.delete(node.drive_id);
+                    else next.add(node.drive_id);
+                    return next;
+                  });
+                }}
+              >
+                <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                  {hasChildren ? (
+                    <span className="w-4 h-4 rounded flex items-center justify-center text-slate-400 group-hover:text-slate-700">
+                      {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    </span>
+                  ) : (
+                    <div className="w-4 shrink-0" />
+                  )}
 
-            return (
-              <div key={node.drive_id} className="text-xs">
-                {/* 폴더 행 */}
-                <div
-                  className={`flex items-center justify-between p-1.5 rounded-xl transition-all cursor-pointer select-none group ${
-                    isFolderChecked
-                      ? 'bg-indigo-50/90 text-indigo-900 font-black border border-indigo-200 shadow-2xs'
-                      : 'hover:bg-slate-100 text-slate-700 font-bold border border-transparent'
-                  }`}
-                  onClick={() => {
-                    setExpandedFolders((prev) => {
-                      const next = new Set(prev);
-                      if (next.has(node.drive_id)) next.delete(node.drive_id);
-                      else next.add(node.drive_id);
-                      return next;
-                    });
-                  }}
-                >
-                  <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                    {/* 펼침 토글 */}
-                    {hasChildren ? (
-                      <span className="w-4 h-4 rounded flex items-center justify-center text-slate-400 group-hover:text-slate-700">
-                        {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                      </span>
-                    ) : (
-                      <div className="w-4 shrink-0" />
-                    )}
-
-                    {/* 폴더 체크박스 */}
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        toggleFolderSelection(node.drive_id);
-                      }}
-                      className="p-0.5 hover:scale-110 transition-transform cursor-pointer"
-                    >
-                      {isFolderChecked ? (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (builderTrack === 'auto') toggleAutoFolderCascade(node);
+                      else toggleManualFolderSelection(node.drive_id);
+                    }}
+                    className="p-0.5 hover:scale-110 transition-transform cursor-pointer"
+                    title={
+                      builderTrack === 'auto'
+                        ? '클릭 시 하위 전체 선택 / 다시 클릭 시 해제'
+                        : '구간 추출 대상 폴더 선택'
+                    }
+                  >
+                    {builderTrack === 'auto' ? (
+                      autoState === 'checked' ? (
                         <CheckSquare size={15} className="text-indigo-600 fill-indigo-100" />
+                      ) : autoState === 'partial' ? (
+                        <MinusSquare size={15} className="text-indigo-500 fill-indigo-50" />
                       ) : (
                         <Square size={15} className="text-slate-400" />
-                      )}
-                    </button>
-
-                    {isExpanded ? (
-                      <FolderOpen size={15} className="text-amber-500 shrink-0" />
+                      )
+                    ) : isManualChecked ? (
+                      <CheckSquare size={15} className="text-indigo-600 fill-indigo-100" />
                     ) : (
-                      <Folder size={15} className="text-amber-500 shrink-0" />
+                      <Square size={15} className="text-slate-400" />
                     )}
+                  </button>
 
-                    <span className="truncate text-xs">{node.name}</span>
-                    <span className="text-[10px] text-slate-400 font-normal">
-                      ({node.files?.length || 0})
+                  {isExpanded ? (
+                    <FolderOpen size={15} className="text-amber-500 shrink-0" />
+                  ) : (
+                    <Folder size={15} className="text-amber-500 shrink-0" />
+                  )}
+
+                  <span className="truncate text-xs">{node.name}</span>
+                  <span className="text-[10px] text-slate-400 font-normal shrink-0">
+                    ({node.files?.length ? node.files.length : recursiveCount})
+                  </span>
+                </div>
+
+                {builderTrack === 'auto' ? (
+                  autoState === 'checked' ? (
+                    <span className="text-[10px] bg-indigo-100 text-indigo-700 px-1.5 py-0.5 rounded-md font-extrabold shrink-0">
+                      포함됨
                     </span>
-                  </div>
-
-                  {isFolderChecked && (
+                  ) : autoState === 'partial' ? (
+                    <span className="text-[10px] bg-amber-100 text-amber-700 px-1.5 py-0.5 rounded-md font-extrabold shrink-0">
+                      일부 선택
+                    </span>
+                  ) : null
+                ) : (
+                  isManualChecked && (
                     <span className="text-[10px] bg-indigo-100 text-indigo-700 px-1.5 py-0.5 rounded-md font-extrabold shrink-0">
                       구간 추출 대상
                     </span>
-                  )}
-                </div>
-
-                {/* 하위 노드 렌더링 */}
-                {isExpanded && (
-                  <div className="mt-1">
-                    {node.subFolders && node.subFolders.length > 0 && renderRawTree(node.subFolders, depth + 1, currentPath)}
-                    
-                    {node.files && node.files.length > 0 && (
-                      <div className="ml-5 pl-2 border-l border-slate-200 space-y-1 mt-1">
-                        {node.files.map((fileNode) => {
-                          const isSelected = selectedRawFiles.some((f) => f.drive_id === fileNode.drive_id);
-                          const fallbackNum = parseQuestionNum(fileNode.name);
-
-                          if (searchKeyword.trim() && !fileNode.name.toLowerCase().includes(searchKeyword.toLowerCase())) {
-                            return null;
-                          }
-
-                          return (
-                            <div
-                              key={fileNode.drive_id}
-                              className={`flex items-center justify-between p-1 rounded-lg text-[11px] transition-colors cursor-pointer ${
-                                isSelected
-                                  ? 'bg-indigo-50/80 text-indigo-900 font-bold border border-indigo-200'
-                                  : 'hover:bg-slate-100 text-slate-600'
-                              }`}
-                              onClick={() => toggleRawFileSelection(fileNode, node, currentPath)}
-                            >
-                              <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                                <button type="button" className="p-0.5">
-                                  {isSelected ? (
-                                    <CheckSquare size={13} className="text-indigo-600" />
-                                  ) : (
-                                    <Square size={13} className="text-slate-300" />
-                                  )}
-                                </button>
-                                {fallbackNum !== null && (
-                                  <span className="w-5 h-4 rounded bg-slate-100 text-slate-500 text-[10px] font-black flex items-center justify-center shrink-0">
-                                    {fallbackNum}번
-                                  </span>
-                                )}
-                                <span className="truncate">{fileNode.name}</span>
-                              </div>
-
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handlePreviewFile(fileNode.drive_id);
-                                }}
-                                className="p-1 text-slate-400 hover:text-indigo-600 hover:bg-white rounded transition-colors"
-                                title="문제 미리보기"
-                              >
-                                <Eye size={12} />
-                              </button>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
+                  )
                 )}
               </div>
-            );
-          }
-          return null;
+
+              {isExpanded && (
+                <div className="mt-1">
+                  {node.subFolders && node.subFolders.length > 0 && renderRawTree(node.subFolders, depth + 1, currentPath)}
+
+                  {node.files && node.files.length > 0 && (
+                    <div className="ml-5 pl-2 border-l border-slate-200 space-y-1 mt-1">
+                      {sortLibraryFiles(node.files).map((fileNode) => {
+                        const kw = searchKeyword.trim().toLowerCase();
+                        if (kw && !fileNode.name.toLowerCase().includes(kw) && !node.name.toLowerCase().includes(kw)) {
+                          return null;
+                        }
+
+                        const fallbackNum = parseQuestionNum(fileNode.name);
+                        const isFolderCheckedAuto = autoSelectedFolderIds.has(node.drive_id);
+                        const isSelected =
+                          builderTrack === 'auto'
+                            ? isFolderCheckedAuto && !autoExcludedFileIds.has(fileNode.drive_id)
+                            : selectedRawFiles.some((f) => f.drive_id === fileNode.drive_id);
+
+                        return (
+                          <div
+                            key={fileNode.drive_id}
+                            className={`flex items-center justify-between p-1 rounded-lg text-[11px] transition-colors cursor-pointer ${
+                              isSelected
+                                ? 'bg-indigo-50/80 text-indigo-900 font-bold border border-indigo-200'
+                                : 'hover:bg-slate-100 text-slate-600'
+                            }`}
+                            onClick={() => {
+                              if (builderTrack === 'auto') {
+                                toggleAutoFileExclude(fileNode.drive_id, node.drive_id);
+                              } else {
+                                toggleRawFileSelection(fileNode, node, currentPath);
+                              }
+                            }}
+                          >
+                            <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                              <button type="button" className="p-0.5">
+                                {isSelected ? (
+                                  <CheckSquare size={13} className="text-indigo-600" />
+                                ) : (
+                                  <Square size={13} className="text-slate-300" />
+                                )}
+                              </button>
+                              {fallbackNum !== null && (
+                                <span className="w-6 h-4 rounded bg-slate-100 text-slate-500 text-[10px] font-black flex items-center justify-center shrink-0">
+                                  {fallbackNum}번
+                                </span>
+                              )}
+                              <span className="truncate">{fileNode.name}</span>
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handlePreviewFile(fileNode.drive_id);
+                              }}
+                              className="p-1 text-slate-400 hover:text-indigo-600 hover:bg-white rounded transition-colors"
+                              title="문제 미리보기"
+                            >
+                              <Eye size={12} />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          );
         })}
       </div>
     );
   };
 
+  // ── 자동 생성 미리보기 재귀 렌더러 ──
+  const renderAutoDraftPreview = (draftUnits: AutoDraftUnit[]) => {
+    return (
+      <div className="space-y-2.5">
+        {draftUnits.map((unit) => {
+          const badgeStyle = getDepthBadgeStyle(unit.depth);
+          const shortLabel = getUnitShortDepthLabel(unit.depth);
+          const hasChildren = unit.children.length > 0;
+
+          return (
+            <div
+              key={unit.tempId}
+              className={`rounded-2xl border bg-white overflow-hidden ${
+                unit.depth === 1
+                  ? 'border-slate-200 shadow-2xs'
+                  : unit.depth === 2
+                  ? 'border-indigo-100 bg-indigo-50/20'
+                  : 'border-purple-100 bg-purple-50/20'
+              }`}
+            >
+              <div className="px-3.5 py-2.5 flex items-center justify-between gap-2 bg-slate-50/70 border-b border-slate-100">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className={`text-[11px] font-black px-2 py-0.5 rounded-md shrink-0 ${badgeStyle}`}>
+                    {shortLabel} · {unit.code}
+                  </span>
+                  <span className="font-black text-slate-800 text-xs sm:text-sm truncate">{unit.name}</span>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {unit.items.length > 0 && (
+                    <span className="text-[11px] font-black bg-emerald-50 text-emerald-700 border border-emerald-200 px-2 py-0.5 rounded-md">
+                      {unit.items.length}문항 자동 수록
+                    </span>
+                  )}
+                  {hasChildren && (
+                    <span className="text-[10px] font-bold text-slate-400">
+                      하위 {unit.children.length}개
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {unit.items.length > 0 && (
+                <div className="px-3.5 py-2 flex flex-wrap gap-1.5 bg-white">
+                  {unit.items.slice(0, 6).map((item, idx) => (
+                    <span
+                      key={`${item.drive_id}_${idx}`}
+                      className="text-[10px] font-bold bg-slate-100 text-slate-600 px-2 py-0.5 rounded-md border border-slate-200"
+                    >
+                      {item.question_number !== null && item.question_number !== undefined
+                        ? `${item.question_number}번`
+                        : item.name}
+                    </span>
+                  ))}
+                  {unit.items.length > 6 && (
+                    <span className="text-[10px] font-black text-indigo-600 px-1.5 py-0.5">
+                      +{unit.items.length - 6}문항 더
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {hasChildren && <div className="p-2.5 space-y-2">{renderAutoDraftPreview(unit.children)}</div>}
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
+
+  // ── 우측 저장된 교재 N단계 재귀 빌더 렌더러 ──
+  const renderSavedUnitTree = (units: TextbookUnit[]) => {
+    return (
+      <div className="space-y-2.5">
+        {units.map((unit, idx) => {
+          const isCollapsed = collapsedUnits.has(unit.id);
+          const isTargetActive = activeTargetUnitId === unit.id;
+          const directQuestions = currentTextbookItems
+            .filter((i) => getItemResolvedUnitId(i) === unit.id)
+            .sort((a, b) => (a.order_index || 0) - (b.order_index || 0));
+
+          const hasChildren = unit.children && unit.children.length > 0;
+          const totalCount = unit.totalItemCount ?? directQuestions.length;
+          const isItemsExpanded =
+            expandedItemLists.has(unit.id) || (directQuestions.length > 0 && directQuestions.length <= 6 && isTargetActive);
+
+          const badgeStyle = getDepthBadgeStyle(unit.depth);
+          const shortLabel = getUnitShortDepthLabel(unit.depth);
+
+          return (
+            <div
+              key={unit.id}
+              className={`rounded-2xl border overflow-hidden transition-all ${
+                isTargetActive
+                  ? 'border-2 border-indigo-500 bg-indigo-50/40 shadow-md shadow-indigo-100/50'
+                  : unit.depth === 1
+                  ? 'border-slate-200 bg-white shadow-2xs'
+                  : 'border-slate-200/90 bg-white'
+              }`}
+            >
+              {/* 단원 헤더 바 */}
+              <div
+                className={`p-3 flex items-center justify-between gap-2 ${
+                  unit.depth === 1 ? 'bg-slate-50 border-b border-slate-100' : 'bg-slate-50/50 border-b border-slate-100/80'
+                }`}
+              >
+                <div className="flex items-center gap-2 min-w-0 flex-1">
+                  {(hasChildren || directQuestions.length > 0) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCollapsedUnits((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(unit.id)) next.delete(unit.id);
+                          else next.add(unit.id);
+                          return next;
+                        });
+                      }}
+                      className="w-5 h-5 rounded-md bg-white border border-slate-200 flex items-center justify-center text-slate-500 shadow-2xs shrink-0 cursor-pointer"
+                    >
+                      {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                    </button>
+                  )}
+
+                  <div
+                    className="flex items-center gap-2 min-w-0 flex-1 cursor-pointer select-none"
+                    onClick={() => setActiveTargetUnitId(unit.id)}
+                  >
+                    <span className={`text-[11px] font-black px-2 py-0.5 rounded-md shrink-0 ${badgeStyle}`}>
+                      {shortLabel} · {unit.code}
+                    </span>
+                    <span className={`font-black text-slate-800 truncate ${unit.depth === 1 ? 'text-sm' : 'text-xs'}`}>
+                      {unit.name}
+                    </span>
+                    {builderTrack === 'manual' &&
+                      (isTargetActive ? (
+                        <span className="text-[10px] font-black bg-indigo-600 text-white px-2 py-0.5 rounded-md flex items-center gap-1 shadow-2xs shrink-0">
+                          <Sparkles size={10} />
+                          <span>매핑 타깃</span>
+                        </span>
+                      ) : (
+                        <span className="text-[10px] text-slate-400 hover:text-indigo-600 underline font-bold shrink-0 hidden sm:inline">
+                          (타깃 지정)
+                        </span>
+                      ))}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1 shrink-0">
+                  <span className="text-[11px] font-black text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded-md">
+                    {totalCount}문항
+                  </span>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUnitModalMode('create');
+                      setUnitModalName('');
+                      setUnitModalParentId(unit.id);
+                      setUnitModalTargetId(null);
+                      setUnitModalDepthLabel(getUnitShortDepthLabel(unit.depth + 1));
+                      setIsUnitModalOpen(true);
+                    }}
+                    className="px-2 py-1 bg-white hover:bg-indigo-50 border border-slate-200 hover:border-indigo-200 text-indigo-600 rounded-lg text-[10px] font-black transition-colors cursor-pointer"
+                    title="하위 단원 추가"
+                  >
+                    + 하위
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleMoveUnit(unit.id, 'up')}
+                    disabled={idx === 0}
+                    className="p-1 text-slate-400 hover:text-slate-700 disabled:opacity-20 cursor-pointer"
+                    title="위로 이동"
+                  >
+                    <ArrowUp size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleMoveUnit(unit.id, 'down')}
+                    disabled={idx === units.length - 1}
+                    className="p-1 text-slate-400 hover:text-slate-700 disabled:opacity-20 cursor-pointer"
+                    title="아래로 이동"
+                  >
+                    <ArrowDown size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUnitModalMode('edit');
+                      setUnitModalName(unit.name);
+                      setUnitModalParentId(unit.parent_id);
+                      setUnitModalTargetId(unit.id);
+                      setUnitModalDepthLabel(shortLabel);
+                      setIsUnitModalOpen(true);
+                    }}
+                    className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                    title="단원명 수정"
+                  >
+                    <Edit3 size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteUnit(unit)}
+                    className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
+                    title="단원 삭제"
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+              </div>
+
+              {/* 단원 본문 (직속 문항 + 하위 단원) */}
+              {!isCollapsed && (
+                <div className="p-3 space-y-2.5 bg-slate-50/20">
+                  {directQuestions.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-bold text-slate-500">
+                          수록 문항 {directQuestions.length}개
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setExpandedItemLists((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(unit.id)) next.delete(unit.id);
+                              else next.add(unit.id);
+                              return next;
+                            });
+                          }}
+                          className="text-[11px] font-black text-indigo-600 hover:underline cursor-pointer"
+                        >
+                          {isItemsExpanded ? '문항 목록 접기 ▲' : `문항 목록 펼치기 (${directQuestions.length}) ▼`}
+                        </button>
+                      </div>
+
+                      {isItemsExpanded && (
+                        <div className="space-y-1.5 pt-1">
+                          {directQuestions.map((q, qIdx) => (
+                            <div
+                              key={q.id}
+                              className="flex items-center justify-between p-2 rounded-xl bg-white border border-slate-200/80 hover:border-slate-300 text-xs transition-colors"
+                            >
+                              <div className="flex items-center gap-2 min-w-0 flex-1">
+                                <span className="w-5 h-5 rounded-md bg-indigo-50 text-indigo-700 font-black text-[10px] flex items-center justify-center shrink-0 border border-indigo-100">
+                                  {qIdx + 1}
+                                </span>
+                                <span className="font-bold text-slate-800 truncate">{q.name}</span>
+                                {q.folder_name && (
+                                  <span className="text-[10px] text-slate-400 bg-slate-100 px-1.5 py-0.5 rounded shrink-0">
+                                    {q.folder_name}
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => handlePreviewFile(q.drive_id)}
+                                  className="p-1 text-slate-400 hover:text-indigo-600 hover:bg-slate-50 rounded cursor-pointer"
+                                  title="미리보기"
+                                >
+                                  <Eye size={12} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleMoveItemInUnit(unit.id, q.id, 'up')}
+                                  disabled={qIdx === 0}
+                                  className="p-1 text-slate-300 hover:text-slate-600 disabled:opacity-20 cursor-pointer"
+                                  title="순서 위로"
+                                >
+                                  <ArrowUp size={11} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleMoveItemInUnit(unit.id, q.id, 'down')}
+                                  disabled={qIdx === directQuestions.length - 1}
+                                  className="p-1 text-slate-300 hover:text-slate-600 disabled:opacity-20 cursor-pointer"
+                                  title="순서 아래로"
+                                >
+                                  <ArrowDown size={11} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteItem(q.id)}
+                                  className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
+                                  title="교재에서 제외"
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {hasChildren && renderSavedUnitTree(unit.children)}
+
+                  {!hasChildren && directQuestions.length === 0 && (
+                    <div className="text-[11px] text-slate-400 text-center py-3 bg-slate-50/80 rounded-lg border border-dashed border-slate-200">
+                      {builderTrack === 'manual' && isTargetActive ? (
+                        <span className="text-indigo-600 font-bold">
+                          👈 좌측 원천 라이브러리에서 문제를 체크하고 추출 버튼을 누르면 이곳에 담깁니다.
+                        </span>
+                      ) : (
+                        <span>수록된 문항이 없습니다. (단원을 클릭해 타깃 지정 또는 하위 단원을 추가하세요)</span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
+
+  const activeSelectionCount =
+    builderTrack === 'auto' ? autoSelectedFolderIds.size : selectedFolderIds.size;
+
   return (
     <div className="p-6 md:p-8 max-w-[1600px] mx-auto space-y-6 animate-in fade-in duration-300">
-      
       {/* ── 1. 상단 타이틀 헤더 & 학년 선택 탭 ── */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-200 pb-5">
         <div>
-          <div className="flex items-center gap-3 mb-1">
+          <div className="flex items-center gap-3 mb-1 flex-wrap">
             <div className="w-10 h-10 bg-gradient-to-br from-indigo-600 to-purple-600 text-white rounded-xl flex items-center justify-center font-black shadow-lg shadow-indigo-200">
               <BookOpen size={22} />
             </div>
-            <h1 className="text-2xl font-black text-slate-800 tracking-tight">
-              교재자료 DB 구축
-            </h1>
+            <h1 className="text-2xl font-black text-slate-800 tracking-tight">교재자료 DB 구축</h1>
             <span className="text-xs px-2.5 py-1 bg-indigo-50 text-indigo-600 border border-indigo-200 rounded-full font-bold">
-              원천 라이브러리 기반 단원별 교재 빌딩 센터
+              수동 · 자동 투트랙 교재 빌딩 센터
             </span>
           </div>
           <p className="text-xs md:text-sm font-medium text-slate-500">
-            구글 드라이브에서 동기화된 원천 DB에서 문항들을 선별하여 <strong>[교재명 &gt; 대단원 &gt; 소단원]</strong> 계층 구조에 체계적으로 배치합니다.
+            원천 DB 폴더 구조를 자동 분석해 <strong>[1 / 1.1 / 1.1.1 / 1.1.1.1]</strong> 계층으로 한 번에 교재 DB를 생성하거나, 수동으로 단원별 문항을 구성합니다.
           </p>
         </div>
 
-        {/* 학년 선택 탭 */}
         <div className="flex items-center gap-1.5 bg-slate-100 p-1.5 rounded-2xl shrink-0">
           {GRADES.map((g) => (
             <button
               key={g}
               onClick={() => setSelectedGrade(g)}
-              className={`px-4 py-2 rounded-xl text-xs font-black transition-all ${
+              className={`px-4 py-2 rounded-xl text-xs font-black transition-all cursor-pointer ${
                 selectedGrade === g
                   ? 'bg-white text-indigo-600 shadow-sm scale-105'
                   : 'text-slate-500 hover:text-slate-800'
@@ -1088,142 +1498,351 @@ export default function TextbookDataManagerMain() {
         </div>
       </div>
 
-      {/* ── 2. 스마트 문항 구간 일괄 추출기 & 타깃 소단원 매핑 바 ── */}
+      {/* ── 2. 투트랙 컨트롤 배너 (자동 구축 vs 수동 구축) ── */}
       <div className="bg-gradient-to-r from-indigo-50/80 via-white to-purple-50/80 border-2 border-indigo-200/90 rounded-3xl p-5 md:p-6 shadow-xs space-y-4">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-indigo-100 pb-3">
-          <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center shadow-md shadow-indigo-200 shrink-0">
-              <Sparkles size={18} />
-            </div>
-            <div>
-              <h3 className="text-base font-black text-slate-800 flex items-center gap-2">
-                <span>문항 번호 구간 일괄 추출기</span>
-                <span className="text-[11px] px-2.5 py-0.5 bg-indigo-100 text-indigo-800 rounded-full font-bold">
-                  단원 자동 매핑 지원
-                </span>
-              </h3>
-              <p className="text-xs text-slate-500 font-medium">
-                좌측에서 회차/유형 폴더들을 체크하고 <strong>추출할 번호 구간</strong>을 입력하면, 우측에서 <strong>선택된 타깃 소단원</strong>에 즉시 담깁니다!
-              </p>
-            </div>
-          </div>
-
-          {/* 선택 현황 요약 배지 */}
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="px-3 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-600 shadow-2xs flex items-center gap-1.5">
-              <Folder size={14} className="text-indigo-600" />
-              <span>선택된 폴더:</span>
-              <strong className="text-indigo-600 font-black">{selectedFolderIds.size}개</strong>
-            </span>
-            <span className="px-3 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-600 shadow-2xs flex items-center gap-1.5">
-              <Sparkles size={14} className="text-purple-600" />
-              <span>추출 예상 문항:</span>
-              <strong className="text-purple-600 font-black">{matchedItemsFromRanges.length}문제</strong>
-            </span>
-          </div>
-        </div>
-
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pt-1">
-          {/* 번호 구간 설정 컨트롤 */}
-          <div className="flex items-center gap-3 flex-wrap flex-1">
-            <div className="flex items-center gap-1.5 text-xs font-black text-slate-700">
-              <Filter size={14} className="text-indigo-600" />
-              <span>추출 번호 구간:</span>
-            </div>
-
-            {numberRanges.map((range, idx) => (
-              <div
-                key={range.id}
-                className="flex items-center gap-1.5 bg-white border border-indigo-200 px-3 py-1.5 rounded-2xl shadow-2xs"
-              >
-                <input
-                  type="number"
-                  min="1"
-                  placeholder="시작"
-                  value={range.start}
-                  onChange={(e) => updateNumberRange(range.id, 'start', e.target.value)}
-                  className="w-14 px-2 py-1 bg-slate-50 border border-slate-200 rounded-lg text-center font-black text-indigo-700 text-xs focus:outline-none focus:border-indigo-600 focus:bg-white transition-colors"
-                />
-                <span className="text-xs font-black text-slate-400">~</span>
-                <input
-                  type="number"
-                  min="1"
-                  placeholder="종료"
-                  value={range.end}
-                  onChange={(e) => updateNumberRange(range.id, 'end', e.target.value)}
-                  className="w-14 px-2 py-1 bg-slate-50 border border-slate-200 rounded-lg text-center font-black text-indigo-700 text-xs focus:outline-none focus:border-indigo-600 focus:bg-white transition-colors"
-                />
-                <span className="text-xs font-bold text-slate-600">번</span>
-
-                {numberRanges.length > 1 && (
-                  <button
-                    type="button"
-                    onClick={() => removeNumberRange(range.id)}
-                    className="ml-1 text-slate-300 hover:text-rose-500 font-bold"
-                  >
-                    ✕
-                  </button>
-                )}
-              </div>
-            ))}
-
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-indigo-100 pb-3.5">
+          {/* 투트랙 세그먼트 스위치 */}
+          <div className="inline-flex items-center bg-slate-100/90 p-1 rounded-2xl border border-slate-200 self-start">
             <button
               type="button"
-              onClick={addNumberRange}
-              className="px-2.5 py-1.5 bg-white hover:bg-slate-50 border border-dashed border-indigo-300 rounded-xl text-xs font-bold text-indigo-600 transition-colors cursor-pointer"
+              onClick={() => setBuilderTrack('auto')}
+              className={`px-4 py-2 rounded-xl text-xs font-black flex items-center gap-1.5 transition-all cursor-pointer ${
+                builderTrack === 'auto'
+                  ? 'bg-gradient-to-r from-indigo-600 to-purple-600 text-white shadow-md shadow-indigo-200'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
             >
-              + 구간 추가
+              <Wand2 size={14} />
+              <span>⚡ 자동 구축 (폴더 구조 → 새 교재 DB 일괄 생성)</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setBuilderTrack('manual')}
+              className={`px-4 py-2 rounded-xl text-xs font-black flex items-center gap-1.5 transition-all cursor-pointer ${
+                builderTrack === 'manual'
+                  ? 'bg-slate-800 text-white shadow-md'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Wrench size={14} />
+              <span>🛠 수동 구축 (단원 직접 작성 · 번호 구간 추출)</span>
             </button>
           </div>
 
-          {/* 타깃 소단원 배지 & 담기 버튼 */}
-          <div className="flex items-center gap-3 flex-wrap">
-            <div className="px-3.5 py-2 bg-white border-2 border-indigo-300 rounded-2xl shadow-2xs flex items-center gap-2">
-              <span className="text-[10px] bg-indigo-600 text-white font-black px-2 py-0.5 rounded-md">
-                🎯 매핑 대상 단원
-              </span>
-              <span className="text-xs font-black text-slate-800">
-                {activeTargetInfo ? (
-                  <>
-                    <span className="text-slate-400">{activeTargetInfo.majorName} &gt; </span>
-                    <span className="text-indigo-600">{activeTargetInfo.minorName}</span>
-                  </>
-                ) : (
-                  <span className="text-rose-500 font-bold">(우측에서 소단원을 먼저 선택하세요)</span>
-                )}
-              </span>
-            </div>
-
-            <button
-              type="button"
-              onClick={handleExtractToActiveMinor}
-              disabled={isExtracting || !activeTargetInfo || selectedFolderIds.size === 0 || matchedItemsFromRanges.length === 0}
-              className="px-6 py-3.5 bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-700 hover:to-purple-700 disabled:opacity-40 disabled:hover:from-indigo-600 text-white rounded-2xl text-xs font-black transition-all shadow-lg shadow-indigo-200 flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed"
-            >
-              {isExtracting ? (
+          {/* 우측 요약 배지 */}
+          <div className="flex items-center gap-2 flex-wrap">
+            {builderTrack === 'auto' ? (
+              autoAnalysis ? (
                 <>
-                  <Loader2 size={16} className="animate-spin" />
-                  <span>단원으로 문항 담는 중...</span>
+                  <span className="px-3 py-1.5 bg-white border border-indigo-200 rounded-xl text-xs font-bold text-slate-700 shadow-2xs flex items-center gap-1.5">
+                    <GitBranch size={14} className="text-indigo-600" />
+                    <span>감지된 깊이:</span>
+                    <strong className="text-indigo-600 font-black">{autoAnalysis.detectedMaxDepth}겹</strong>
+                  </span>
+                  <span className="px-3 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-600 shadow-2xs flex items-center gap-1.5">
+                    <Layers size={14} className="text-purple-600" />
+                    <span>생성 단원:</span>
+                    <strong className="text-purple-600 font-black">{autoAnalysis.totalUnitCount}개</strong>
+                  </span>
+                  <span className="px-3 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-600 shadow-2xs flex items-center gap-1.5">
+                    <Sparkles size={14} className="text-emerald-600" />
+                    <span>수록 예정:</span>
+                    <strong className="text-emerald-600 font-black">{autoAnalysis.totalItemCount}문제</strong>
+                  </span>
                 </>
               ) : (
-                <>
-                  <Sparkles size={16} />
-                  <span>
-                    {selectedFolderIds.size > 0
-                      ? `선택한 소단원에 ${matchedItemsFromRanges.length}개 문항 일괄 담기`
-                      : '왼쪽 폴더를 체크해주세요'}
-                  </span>
-                  <ArrowRight size={16} />
-                </>
-              )}
-            </button>
+                <span className="text-xs font-bold text-indigo-600 bg-indigo-50 px-3 py-1.5 rounded-xl border border-indigo-200">
+                  👈 좌측에서 교재 폴더(예: rpm)를 1번 클릭하면 구조가 자동 분석됩니다
+                </span>
+              )
+            ) : (
+              <>
+                <span className="px-3 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-600 shadow-2xs flex items-center gap-1.5">
+                  <Folder size={14} className="text-indigo-600" />
+                  <span>선택된 폴더:</span>
+                  <strong className="text-indigo-600 font-black">{selectedFolderIds.size}개</strong>
+                </span>
+                <span className="px-3 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-600 shadow-2xs flex items-center gap-1.5">
+                  <Sparkles size={14} className="text-purple-600" />
+                  <span>추출 예상 문항:</span>
+                  <strong className="text-purple-600 font-black">{matchedItemsFromRanges.length}문제</strong>
+                </span>
+              </>
+            )}
           </div>
         </div>
+
+        {/* 트랙별 컨트롤 영역 */}
+        {builderTrack === 'auto' ? (
+          autoAnalysis ? (
+            <div className="space-y-3">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                {/* 새 교재명 입력 + 매핑 깊이 요약 */}
+                <div className="flex flex-col sm:flex-row sm:items-center gap-3 flex-1 min-w-0">
+                  <div className="flex items-center gap-2 bg-white border border-indigo-200 rounded-2xl px-3 py-1.5 shadow-2xs flex-1 max-w-md">
+                    <span className="text-[11px] font-black bg-indigo-600 text-white px-2 py-0.5 rounded-md shrink-0">
+                      새 교재 DB명
+                    </span>
+                    <input
+                      type="text"
+                      value={autoBookName}
+                      onChange={(e) => {
+                        setIsAutoBookNameEdited(true);
+                        setAutoBookName(e.target.value);
+                      }}
+                      placeholder="예: [공수1] RPM"
+                      className="w-full text-xs font-black text-slate-800 focus:outline-none bg-transparent"
+                    />
+                  </div>
+
+                  {/* 감지된 깊이 안내 배지 */}
+                  <div className="text-xs font-bold text-slate-600 bg-white border border-slate-200 rounded-2xl px-3 py-2 flex items-center gap-2">
+                    <CheckCircle2 size={14} className="text-emerald-600 shrink-0" />
+                    <span>
+                      {autoAnalysis.detectedMaxDepth === 1 && '1겹 구조 → 대단원(1, 2, 3...) 자동 생성'}
+                      {autoAnalysis.detectedMaxDepth === 2 && '2겹 구조 → 대·중(1.1, 1.2...) 자동 생성'}
+                      {autoAnalysis.detectedMaxDepth === 3 && '3겹 구조 → 대·중·소(1.1.1...) 3중 구조 생성'}
+                      {autoAnalysis.detectedMaxDepth >= 4 &&
+                        (autoDeepPolicy === 'cap3'
+                          ? `${autoAnalysis.detectedMaxDepth}겹 감지 → 대·중·소(1.1.1)에 하위 문항 통합`
+                          : `${autoAnalysis.detectedMaxDepth}겹 감지 → 1.1.1.1 다단계 깊이 유지`)}
+                    </span>
+                  </div>
+                </div>
+
+                {/* 실행 버튼 */}
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setAutoUseRangeFilter((v) => !v)}
+                    className={`px-3 py-2.5 rounded-2xl text-xs font-black border transition-colors cursor-pointer ${
+                      autoUseRangeFilter
+                        ? 'bg-indigo-100 border-indigo-300 text-indigo-700'
+                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    <Filter size={13} className="inline mr-1" />
+                    번호 구간 필터 {autoUseRangeFilter ? 'ON' : 'OFF'}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleAutoCreateTextbook}
+                    disabled={isExtracting || autoAnalysis.totalItemCount === 0}
+                    className="px-6 py-3 bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-700 hover:to-purple-700 disabled:opacity-40 text-white rounded-2xl text-xs font-black transition-all shadow-lg shadow-indigo-200 flex items-center gap-2 cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    {isExtracting ? (
+                      <>
+                        <Loader2 size={15} className="animate-spin" />
+                        <span>새 교재 DB 생성 중...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Wand2 size={15} />
+                        <span>목차 + {autoAnalysis.totalItemCount}문항 새 교재 DB 생성</span>
+                        <ArrowRight size={15} />
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              {/* 4겹 이상(소단원 하위 폴더 감지 시) 구조 선택 바 */}
+              {autoAnalysis.hasDeepSubfolders && (
+                <div className="bg-amber-50/90 border border-amber-200 rounded-2xl p-3 flex flex-col md:flex-row md:items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 text-xs font-black text-amber-900">
+                    <AlertTriangle size={16} className="text-amber-600 shrink-0" />
+                    <span>
+                      소단원 하위에 추가 폴더({autoAnalysis.detectedMaxDepth}겹)가 감지되었습니다. 구조 방식을 선택하세요:
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => setAutoDeepPolicy('cap3')}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-black border transition-all cursor-pointer ${
+                        autoDeepPolicy === 'cap3'
+                          ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      대·중·소(1.1.1) 3중 구조 + 소 하위에 모두 넣기 (추천)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAutoDeepPolicy('preserve')}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-black border transition-all cursor-pointer ${
+                        autoDeepPolicy === 'preserve'
+                          ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      {autoAnalysis.detectedMaxDepth}겹 깊이 그대로 유지 (1.1.1.1...)
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* 선택 번호 구간 필터 (ON일 때만 표시) */}
+              {autoUseRangeFilter && (
+                <div className="flex items-center gap-2 flex-wrap bg-white border border-indigo-100 rounded-2xl p-2.5">
+                  <span className="text-xs font-black text-slate-600 px-1">추출 번호 구간:</span>
+                  {numberRanges.map((range) => (
+                    <div key={range.id} className="flex items-center gap-1 bg-slate-50 border border-slate-200 px-2.5 py-1 rounded-xl">
+                      <input
+                        type="number"
+                        min="1"
+                        value={range.start}
+                        onChange={(e) => updateNumberRange(range.id, 'start', e.target.value)}
+                        className="w-12 text-center text-xs font-black text-indigo-700 bg-white border border-slate-200 rounded-md py-0.5"
+                      />
+                      <span className="text-xs text-slate-400 font-black">~</span>
+                      <input
+                        type="number"
+                        min="1"
+                        value={range.end}
+                        onChange={(e) => updateNumberRange(range.id, 'end', e.target.value)}
+                        className="w-12 text-center text-xs font-black text-indigo-700 bg-white border border-slate-200 rounded-md py-0.5"
+                      />
+                      <span className="text-xs font-bold text-slate-600">번</span>
+                      {numberRanges.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => removeNumberRange(range.id)}
+                          className="ml-1 text-slate-400 hover:text-rose-500 text-xs font-bold cursor-pointer"
+                        >
+                          ✕
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={addNumberRange}
+                    className="px-2.5 py-1 text-xs font-bold text-indigo-600 border border-dashed border-indigo-300 rounded-xl hover:bg-indigo-50 cursor-pointer"
+                  >
+                    + 구간 추가
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-500 bg-white/80 border border-indigo-100 rounded-2xl p-3.5">
+              <div className="space-y-0.5">
+                <p className="font-bold text-slate-700">
+                  1️⃣ 좌측에서 원천 폴더(예: <strong className="text-indigo-600">공수1 &gt; rpm</strong>)를 한 번만 체크하면 하위 폴더·문항이 자동 선택됩니다. (필요 없는 단원·문항만 개별 해제)
+                </p>
+                <p className="text-[11px] text-slate-500">
+                  2️⃣ 폴더 깊이(1겹 <code className="bg-slate-100 px-1 rounded">1</code> / 2겹 <code className="bg-slate-100 px-1 rounded">1.1</code> / 3겹 <code className="bg-slate-100 px-1 rounded">1.1.1</code> / 4겹 이상 <code className="bg-slate-100 px-1 rounded">선택</code>)를 자동 분석해 새 교재 DB를 만듭니다.
+                </p>
+              </div>
+            </div>
+          )
+        ) : (
+          /* ── 수동 구축 모드: 기존 번호 구간 추출기 ── */
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pt-1">
+            <div className="flex items-center gap-3 flex-wrap flex-1">
+              <div className="flex items-center gap-1.5 text-xs font-black text-slate-700">
+                <Filter size={14} className="text-indigo-600" />
+                <span>추출 번호 구간:</span>
+              </div>
+
+              {numberRanges.map((range) => (
+                <div
+                  key={range.id}
+                  className="flex items-center gap-1.5 bg-white border border-indigo-200 px-3 py-1.5 rounded-2xl shadow-2xs"
+                >
+                  <input
+                    type="number"
+                    min="1"
+                    placeholder="시작"
+                    value={range.start}
+                    onChange={(e) => updateNumberRange(range.id, 'start', e.target.value)}
+                    className="w-14 px-2 py-1 bg-slate-50 border border-slate-200 rounded-lg text-center font-black text-indigo-700 text-xs focus:outline-none focus:border-indigo-600 focus:bg-white transition-colors"
+                  />
+                  <span className="text-xs font-black text-slate-400">~</span>
+                  <input
+                    type="number"
+                    min="1"
+                    placeholder="종료"
+                    value={range.end}
+                    onChange={(e) => updateNumberRange(range.id, 'end', e.target.value)}
+                    className="w-14 px-2 py-1 bg-slate-50 border border-slate-200 rounded-lg text-center font-black text-indigo-700 text-xs focus:outline-none focus:border-indigo-600 focus:bg-white transition-colors"
+                  />
+                  <span className="text-xs font-bold text-slate-600">번</span>
+
+                  {numberRanges.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => removeNumberRange(range.id)}
+                      className="ml-1 text-slate-300 hover:text-rose-500 font-bold cursor-pointer"
+                    >
+                      ✕
+                    </button>
+                  )}
+                </div>
+              ))}
+
+              <button
+                type="button"
+                onClick={addNumberRange}
+                className="px-2.5 py-1.5 bg-white hover:bg-slate-50 border border-dashed border-indigo-300 rounded-xl text-xs font-bold text-indigo-600 transition-colors cursor-pointer"
+              >
+                + 구간 추가
+              </button>
+            </div>
+
+            <div className="flex items-center gap-3 flex-wrap">
+              <div className="px-3.5 py-2 bg-white border-2 border-indigo-300 rounded-2xl shadow-2xs flex items-center gap-2">
+                <span className="text-[10px] bg-indigo-600 text-white font-black px-2 py-0.5 rounded-md">
+                  🎯 매핑 대상 단원
+                </span>
+                <span className="text-xs font-black text-slate-800">
+                  {activeTargetPath.length > 0 ? (
+                    activeTargetPath.map((u, i) => (
+                      <React.Fragment key={u.id}>
+                        {i > 0 && <span className="text-slate-400 mx-1">&gt;</span>}
+                        <span className={i === activeTargetPath.length - 1 ? 'text-indigo-600' : 'text-slate-500'}>
+                          {u.name}
+                        </span>
+                      </React.Fragment>
+                    ))
+                  ) : (
+                    <span className="text-rose-500 font-bold">(우측에서 단원을 먼저 선택하세요)</span>
+                  )}
+                </span>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleExtractToActiveUnit}
+                disabled={isExtracting || activeTargetPath.length === 0 || selectedFolderIds.size === 0 || matchedItemsFromRanges.length === 0}
+                className="px-6 py-3.5 bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-700 hover:to-purple-700 disabled:opacity-40 text-white rounded-2xl text-xs font-black transition-all shadow-lg shadow-indigo-200 flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed"
+              >
+                {isExtracting ? (
+                  <>
+                    <Loader2 size={16} className="animate-spin" />
+                    <span>단원으로 문항 담는 중...</span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles size={16} />
+                    <span>
+                      {selectedFolderIds.size > 0
+                        ? `선택한 단원에 ${matchedItemsFromRanges.length}개 문항 일괄 담기`
+                        : '왼쪽 폴더를 체크해주세요'}
+                    </span>
+                    <ArrowRight size={16} />
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
-      {/* ── 3. 메인 2분할 레이아웃: 좌측(원천 DB) vs 우측(3단 교재 빌더) ── */}
+      {/* ── 3. 메인 2분할 레이아웃: 좌측(원천 DB) vs 우측(교재 DB 빌더/미리보기) ── */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        
         {/* ── 좌측: 원천 DB 라이브러리 (5 / 12) ── */}
         <div className="lg:col-span-5 bg-white rounded-3xl border border-slate-200 p-6 shadow-xs space-y-4 min-h-[680px] flex flex-col">
           <div className="flex items-center justify-between pb-3 border-b border-slate-100 flex-wrap gap-2">
@@ -1233,7 +1852,9 @@ export default function TextbookDataManagerMain() {
                 <span>{selectedGrade} 원천 DB 라이브러리</span>
               </h3>
               <p className="text-xs text-slate-400 mt-0.5">
-                폴더 체크박스를 선택하면 상단 구간 추출기로 원하는 소단원에 한번에 담을 수 있습니다.
+                {builderTrack === 'auto'
+                  ? '폴더를 1번 클릭하면 하위 전체가 자동 선택되며, 제외할 항목만 개별 해제할 수 있습니다.'
+                  : '폴더 체크박스를 선택하면 상단 구간 추출기로 원하는 단원에 한번에 담을 수 있습니다.'}
               </p>
             </div>
 
@@ -1245,19 +1866,18 @@ export default function TextbookDataManagerMain() {
               >
                 전체 폴더 선택
               </button>
-              {selectedFolderIds.size > 0 && (
+              {activeSelectionCount > 0 && (
                 <button
                   type="button"
                   onClick={handleDeselectAllFolders}
                   className="px-2.5 py-1 text-xs text-rose-500 hover:bg-rose-50 font-bold rounded-xl transition-colors cursor-pointer"
                 >
-                  선택 해제 ({selectedFolderIds.size})
+                  선택 해제 ({activeSelectionCount})
                 </button>
               )}
             </div>
           </div>
 
-          {/* 검색 바 */}
           <div className="relative">
             <Search size={14} className="absolute left-3 top-3 text-slate-400" />
             <input
@@ -1269,8 +1889,7 @@ export default function TextbookDataManagerMain() {
             />
           </div>
 
-          {/* 트리 영역 */}
-          <div className="flex-1 overflow-y-auto max-h-[500px] pr-1 scrollbar-thin">
+          <div className="flex-1 overflow-y-auto max-h-[520px] pr-1 scrollbar-thin">
             {loadingRaw ? (
               <div className="py-24 text-center space-y-3">
                 <Loader2 size={30} className="animate-spin text-indigo-600 mx-auto" />
@@ -1286,8 +1905,26 @@ export default function TextbookDataManagerMain() {
             )}
           </div>
 
-          {/* 수동 선택 바닥 액션 */}
-          {selectedRawFiles.length > 0 && (
+          {/* 하단 액션 요약 */}
+          {builderTrack === 'auto' && autoAnalysis && (
+            <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-2 bg-indigo-50/70 p-3 rounded-2xl">
+              <span className="text-xs font-bold text-slate-700">
+                자동 선택: <strong className="text-indigo-600 font-black">{autoAnalysis.totalUnitCount}개 단원</strong> ·{' '}
+                <strong className="text-purple-600 font-black">{autoAnalysis.totalItemCount}문항</strong>
+              </span>
+              <button
+                type="button"
+                onClick={handleAutoCreateTextbook}
+                disabled={isExtracting || autoAnalysis.totalItemCount === 0}
+                className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-black text-xs rounded-xl shadow-xs transition-colors flex items-center gap-1 cursor-pointer disabled:opacity-40"
+              >
+                <span>새 교재 DB 생성</span>
+                <ArrowRight size={13} />
+              </button>
+            </div>
+          )}
+
+          {builderTrack === 'manual' && selectedRawFiles.length > 0 && (
             <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-2 bg-indigo-50/50 p-3 rounded-2xl">
               <span className="text-xs font-bold text-slate-600">
                 수동 선택: <strong className="text-indigo-600 font-black">{selectedRawFiles.length}개</strong>
@@ -1296,14 +1933,14 @@ export default function TextbookDataManagerMain() {
                 <button
                   type="button"
                   onClick={() => setSelectedRawFiles([])}
-                  className="text-xs text-slate-400 hover:text-slate-600 font-bold"
+                  className="text-xs text-slate-400 hover:text-slate-600 font-bold cursor-pointer"
                 >
                   비우기
                 </button>
                 <button
                   type="button"
-                  onClick={handleAddManualSelectedToMinor}
-                  disabled={!activeTargetInfo || isExtracting}
+                  onClick={handleAddManualSelectedToUnit}
+                  disabled={activeTargetPath.length === 0 || isExtracting}
                   className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-black text-xs rounded-xl shadow-xs transition-colors flex items-center gap-1 cursor-pointer disabled:opacity-40"
                 >
                   <span>타깃 단원에 담기</span>
@@ -1314,25 +1951,46 @@ export default function TextbookDataManagerMain() {
           )}
         </div>
 
-        {/* ── 우측: 교재 목차 & 단원별 빌더 (7 / 12) ── */}
+        {/* ── 우측: 교재 목차 & 단원별 빌더 / 자동 구조 미리보기 (7 / 12) ── */}
         <div className="lg:col-span-7 bg-white rounded-3xl border border-slate-200 p-6 shadow-xs space-y-5 min-h-[680px] flex flex-col">
           <div className="flex items-center justify-between pb-3 border-b border-slate-100 flex-wrap gap-2">
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <BookMarked size={18} className="text-indigo-600" />
-                <h3 className="font-black text-slate-800 text-base">
-                  교재 목차 &amp; 단원별 빌더
-                </h3>
+                <h3 className="font-black text-slate-800 text-base">교재 목차 &amp; 단원별 빌더</h3>
                 <span className="text-[10px] bg-slate-100 text-slate-600 px-2 py-0.5 rounded-md font-extrabold">
-                  3단계 계층 구조
+                  1~N단계 유연 계층 구조
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-0.5">
-                교재명 &gt; 대단원명 &gt; 소단원명 순으로 기입하고, 원하는 소단원을 선택하여 문제를 담습니다.
+                자동 생성된 교재 DB와 수동 생성 교재를 모두 이 화면에서 확인·수정할 수 있습니다.
               </p>
             </div>
 
             <div className="flex items-center gap-2">
+              {builderTrack === 'auto' && autoAnalysis && (
+                <div className="inline-flex bg-slate-100 p-1 rounded-xl border border-slate-200">
+                  <button
+                    type="button"
+                    onClick={() => setRightAutoView('preview')}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-black cursor-pointer ${
+                      rightAutoView === 'preview' ? 'bg-white text-indigo-600 shadow-2xs' : 'text-slate-500'
+                    }`}
+                  >
+                    ⚡ 생성 미리보기
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRightAutoView('saved')}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-black cursor-pointer ${
+                      rightAutoView === 'saved' ? 'bg-white text-indigo-600 shadow-2xs' : 'text-slate-500'
+                    }`}
+                  >
+                    📚 저장된 DB ({textbooks.length})
+                  </button>
+                </div>
+              )}
+
               <button
                 type="button"
                 onClick={() => {
@@ -1345,408 +2003,198 @@ export default function TextbookDataManagerMain() {
                 className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black shadow-xs transition-all flex items-center gap-1.5 cursor-pointer"
               >
                 <Plus size={14} />
-                <span>+ 새 교재 추가</span>
+                <span>+ 수동 새 교재</span>
               </button>
             </div>
           </div>
 
-          {/* 1계층: 교재명 선택 & 통계 바 */}
-          {textbooks.length === 0 ? (
-            <div className="bg-indigo-50/50 border border-dashed border-indigo-200 rounded-2xl p-8 text-center space-y-3">
-              <BookOpen size={36} className="mx-auto text-indigo-400" />
-              <p className="text-sm font-black text-indigo-900">{selectedGrade}에 등록된 교재가 없습니다.</p>
-              <p className="text-xs text-slate-500 max-w-md mx-auto">
-                상단의 <strong>[+ 새 교재 추가]</strong> 버튼을 눌러 교재(예: '2026 내신대비 마스터 수학(상)')를 먼저 만들어주세요.
-              </p>
-              <button
-                type="button"
-                onClick={() => {
-                  setBookModalMode('create');
-                  setBookModalName('');
-                  setBookModalGrade(selectedGrade);
-                  setBookModalDesc('');
-                  setIsBookModalOpen(true);
-                }}
-                className="px-4 py-2 bg-indigo-600 text-white rounded-xl text-xs font-black inline-flex items-center gap-1.5 shadow-sm"
-              >
-                <Plus size={14} />
-                <span>첫 번째 교재 등록하기</span>
-              </button>
+          {/* ── 분기 A: 자동 모드 생성 미리보기 ── */}
+          {builderTrack === 'auto' && autoAnalysis && rightAutoView === 'preview' ? (
+            <div className="flex-1 flex flex-col space-y-4">
+              <div className="bg-gradient-to-r from-indigo-50 to-purple-50 border border-indigo-200 rounded-2xl p-4 flex items-center justify-between gap-3 flex-wrap">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-indigo-600 to-purple-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+                    <FolderTree size={20} />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="font-black text-slate-900 text-sm truncate">
+                        {autoBookName || autoAnalysis.suggestedBookName}
+                      </span>
+                      <span className="text-[10px] bg-emerald-100 text-emerald-700 px-2 py-0.5 rounded-md font-black shrink-0">
+                        생성 대기 미리보기
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      감지 깊이 <strong>{autoAnalysis.detectedMaxDepth}겹</strong> · 총{' '}
+                      <strong>{autoAnalysis.totalUnitCount}개 단원</strong> ·{' '}
+                      <strong className="text-indigo-600">{autoAnalysis.totalItemCount}문항</strong>이 새 교재 DB로 생성됩니다.
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleAutoCreateTextbook}
+                  disabled={isExtracting || autoAnalysis.totalItemCount === 0}
+                  className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black shadow-sm flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+                >
+                  {isExtracting ? <Loader2 size={14} className="animate-spin" /> : <Wand2 size={14} />}
+                  <span>확정 생성하기</span>
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto max-h-[500px] pr-1 scrollbar-thin">
+                {renderAutoDraftPreview(autoAnalysis.units)}
+              </div>
             </div>
           ) : (
-            <div className="bg-gradient-to-r from-slate-50 to-indigo-50/40 border border-slate-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs">
-              <div className="flex items-center gap-3 min-w-0">
-                <div className="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-black shadow-xs shrink-0">
-                  <BookOpen size={20} />
+            /* ── 분기 B: 저장된 교재 DB 목록 & N단계 빌더 ── */
+            <>
+              {loadingTextbooks ? (
+                <div className="py-24 text-center space-y-3">
+                  <Loader2 size={30} className="animate-spin text-indigo-600 mx-auto" />
+                  <p className="text-xs text-slate-400 font-bold">교재 DB 목록을 불러오는 중...</p>
                 </div>
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <select
-                      value={selectedTextbookId || ''}
-                      onChange={(e) => setSelectedTextbookId(e.target.value)}
-                      className="bg-white border border-slate-200 px-3 py-1 rounded-xl text-sm font-black text-slate-800 focus:outline-none cursor-pointer max-w-[280px] truncate shadow-2xs"
+              ) : textbooks.length === 0 ? (
+                <div className="bg-indigo-50/50 border border-dashed border-indigo-200 rounded-2xl p-8 text-center space-y-3">
+                  <BookOpen size={36} className="mx-auto text-indigo-400" />
+                  <p className="text-sm font-black text-indigo-900">{selectedGrade}에 등록된 교재 DB가 없습니다.</p>
+                  <p className="text-xs text-slate-500 max-w-md mx-auto">
+                    좌측 원천 폴더를 체크해 <strong>자동으로 교재 DB를 생성</strong>하거나, 우측 상단의{' '}
+                    <strong>[+ 수동 새 교재]</strong> 버튼으로 직접 만들 수 있습니다.
+                  </p>
+                </div>
+              ) : (
+                <div className="bg-gradient-to-r from-slate-50 to-indigo-50/40 border border-slate-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-black shadow-xs shrink-0">
+                      <BookOpen size={20} />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <select
+                          value={selectedTextbookId || ''}
+                          onChange={(e) => {
+                            const nextId = e.target.value;
+                            setSelectedTextbookId(nextId);
+                            const nextBook = textbooks.find((t) => t.id === nextId);
+                            if (nextBook) {
+                              const units = normalizeTextbookUnits(nextBook);
+                              if (units.length > 0) {
+                                const firstLeaf = units[0].children?.length ? units[0].children[0] : units[0];
+                                setActiveTargetUnitId(firstLeaf.id);
+                              } else {
+                                setActiveTargetUnitId(null);
+                              }
+                            }
+                          }}
+                          className="bg-white border border-slate-200 px-3 py-1 rounded-xl text-sm font-black text-slate-800 focus:outline-none cursor-pointer max-w-[280px] truncate shadow-2xs"
+                        >
+                          {textbooks.map((tb) => (
+                            <option key={tb.id} value={tb.id}>
+                              {tb.name}
+                            </option>
+                          ))}
+                        </select>
+                        <span
+                          className={`text-[10px] px-2 py-0.5 rounded-md font-extrabold shrink-0 ${
+                            currentTextbook?.build_mode === 'auto'
+                              ? 'bg-emerald-100 text-emerald-700'
+                              : 'bg-indigo-100 text-indigo-700'
+                          }`}
+                        >
+                          {currentTextbook?.build_mode === 'auto' ? '⚡ 자동 생성됨' : '🛠 수동 편집'}
+                        </span>
+                      </div>
+                      <div className="text-xs text-slate-500 font-medium mt-1">
+                        총 <strong>{currentUnits.length}개</strong> 대단원 · 최대{' '}
+                        <strong>{currentTextbook?.max_depth || 2}단계</strong> 계층 · 총{' '}
+                        <strong className="text-indigo-600">{currentTextbookItems.length}문항</strong> 수록됨
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setIsBatchOutlineOpen(true)}
+                      className="px-2.5 py-1.5 bg-white hover:bg-slate-100 border border-slate-200 rounded-xl text-xs font-bold text-slate-700 flex items-center gap-1 shadow-2xs transition-colors cursor-pointer"
+                      title="목차 텍스트 일괄 붙여넣기"
                     >
-                      {textbooks.map((tb) => (
-                        <option key={tb.id} value={tb.id}>
-                          {tb.name}
-                        </option>
-                      ))}
-                    </select>
-                    <span className="text-[10px] bg-indigo-100 text-indigo-700 px-2 py-0.5 rounded-md font-extrabold shrink-0">
-                      편집 중
-                    </span>
-                  </div>
-                  <div className="text-xs text-slate-500 font-medium mt-1">
-                    총 <strong>{currentTextbook?.major_units?.length || 0}개</strong> 대단원 ·{' '}
-                    <strong>
-                      {currentTextbook?.major_units?.reduce((acc, m) => acc + (m.minor_units?.length || 0), 0) || 0}개
-                    </strong>{' '}
-                    소단원 · 총 <strong className="text-indigo-600">{currentTextbookItems.length}문항</strong> 수록됨
+                      <ListPlus size={13} className="text-purple-600" />
+                      <span>목차 일괄생성</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!currentTextbook) return;
+                        setBookModalMode('edit');
+                        setBookModalName(currentTextbook.name);
+                        setBookModalGrade(currentTextbook.grade);
+                        setBookModalDesc(currentTextbook.description || '');
+                        setIsBookModalOpen(true);
+                      }}
+                      className="p-1.5 bg-white hover:bg-slate-100 border border-slate-200 rounded-xl text-slate-600 shadow-2xs transition-colors cursor-pointer"
+                      title="교재명 및 정보 수정"
+                    >
+                      <Edit3 size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDeleteTextbook}
+                      className="p-1.5 bg-white hover:bg-rose-50 border border-slate-200 rounded-xl text-slate-400 hover:text-rose-600 shadow-2xs transition-colors cursor-pointer"
+                      title="교재 삭제"
+                    >
+                      <Trash2 size={13} />
+                    </button>
                   </div>
                 </div>
-              </div>
+              )}
 
-              <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setIsBatchOutlineOpen(true)}
-                  className="px-2.5 py-1.5 bg-white hover:bg-slate-100 border border-slate-200 rounded-xl text-xs font-bold text-slate-700 flex items-center gap-1 shadow-2xs transition-colors cursor-pointer"
-                  title="목차 텍스트 일괄 붙여넣기"
-                >
-                  <ListPlus size={13} className="text-purple-600" />
-                  <span>목차 일괄생성</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (!currentTextbook) return;
-                    setBookModalMode('edit');
-                    setBookModalName(currentTextbook.name);
-                    setBookModalGrade(currentTextbook.grade);
-                    setBookModalDesc(currentTextbook.description || '');
-                    setIsBookModalOpen(true);
-                  }}
-                  className="p-1.5 bg-white hover:bg-slate-100 border border-slate-200 rounded-xl text-slate-600 shadow-2xs transition-colors cursor-pointer"
-                  title="교재명 및 정보 수정"
-                >
-                  <Edit3 size={13} />
-                </button>
-                <button
-                  type="button"
-                  onClick={handleDeleteTextbook}
-                  className="p-1.5 bg-white hover:bg-rose-50 border border-slate-200 rounded-xl text-slate-400 hover:text-rose-600 shadow-2xs transition-colors cursor-pointer"
-                  title="교재 삭제"
-                >
-                  <Trash2 size={13} />
-                </button>
-              </div>
-            </div>
-          )}
+              {currentTextbook && (
+                <div className="flex-1 overflow-y-auto max-h-[520px] space-y-3 pr-1 scrollbar-thin">
+                  {currentUnits.length === 0 ? (
+                    <div className="py-16 text-center text-xs text-slate-400 space-y-3">
+                      <Layers size={30} className="mx-auto opacity-30" />
+                      <p>등록된 단원이 없습니다.</p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setUnitModalMode('create');
+                          setUnitModalName('');
+                          setUnitModalParentId(null);
+                          setUnitModalTargetId(null);
+                          setUnitModalDepthLabel('대');
+                          setIsUnitModalOpen(true);
+                        }}
+                        className="px-4 py-2 bg-indigo-50 text-indigo-600 border border-indigo-200 rounded-xl font-black text-xs hover:bg-indigo-100 transition-colors cursor-pointer"
+                      >
+                        + 첫 번째 대단원 추가하기
+                      </button>
+                    </div>
+                  ) : (
+                    renderSavedUnitTree(currentUnits)
+                  )}
 
-          {/* 2 & 3 계층: 대단원 & 소단원 계층 트리 */}
-          {currentTextbook && (
-            <div className="flex-1 overflow-y-auto max-h-[520px] space-y-4 pr-1 scrollbar-thin">
-              {(!currentTextbook.major_units || currentTextbook.major_units.length === 0) ? (
-                <div className="py-16 text-center text-xs text-slate-400 space-y-3">
-                  <Layers size={30} className="mx-auto opacity-30" />
-                  <p>등록된 대단원이 없습니다.</p>
                   <button
                     type="button"
                     onClick={() => {
-                      setMajorModalMode('create');
-                      setMajorModalName('');
-                      setIsMajorModalOpen(true);
+                      setUnitModalMode('create');
+                      setUnitModalName('');
+                      setUnitModalParentId(null);
+                      setUnitModalTargetId(null);
+                      setUnitModalDepthLabel('대');
+                      setIsUnitModalOpen(true);
                     }}
-                    className="px-4 py-2 bg-indigo-50 text-indigo-600 border border-indigo-200 rounded-xl font-black text-xs hover:bg-indigo-100 transition-colors"
+                    className="w-full py-3 bg-white hover:bg-slate-50 border-2 border-dashed border-slate-300 hover:border-indigo-400 text-slate-600 hover:text-indigo-600 rounded-2xl font-black text-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer"
                   >
-                    + 첫 번째 대단원 추가하기
+                    <Plus size={15} />
+                    <span>+ 새 대단원 추가하기</span>
                   </button>
                 </div>
-              ) : (
-                currentTextbook.major_units.map((maj, majIdx) => {
-                  const isMajorCollapsed = collapsedMajorUnits.has(maj.id);
-                  const majItemsCount = currentTextbookItems.filter((i) => i.major_unit_id === maj.id).length;
-
-                  return (
-                    <div
-                      key={maj.id}
-                      className="border border-slate-200 rounded-2xl overflow-hidden bg-white shadow-2xs transition-all"
-                    >
-                      {/* 대단원 헤더 바 */}
-                      <div className="p-3 bg-slate-50 border-b border-slate-100 flex items-center justify-between gap-2">
-                        <div
-                          className="flex items-center gap-2 min-w-0 flex-1 cursor-pointer select-none"
-                          onClick={() => {
-                            setCollapsedMajorUnits((prev) => {
-                              const next = new Set(prev);
-                              if (next.has(maj.id)) next.delete(maj.id);
-                              else next.add(maj.id);
-                              return next;
-                            });
-                          }}
-                        >
-                          <span className="w-5 h-5 rounded-md bg-white border border-slate-200 flex items-center justify-center text-slate-500 shadow-2xs shrink-0">
-                            {isMajorCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-                          </span>
-                          <span className="text-[11px] font-black bg-slate-200 text-slate-700 px-2 py-0.5 rounded-md shrink-0">
-                            대단원 {majIdx + 1}
-                          </span>
-                          <span className="font-black text-slate-800 text-sm truncate">
-                            {maj.name}
-                          </span>
-                          <span className="text-xs text-indigo-600 font-bold shrink-0">
-                            (총 {majItemsCount}문항)
-                          </span>
-                        </div>
-
-                        <div className="flex items-center gap-1 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setMinorModalMode('create');
-                              setMinorModalName('');
-                              setParentMajorForMinor(maj.id);
-                              setIsMinorModalOpen(true);
-                            }}
-                            className="px-2 py-1 bg-white hover:bg-indigo-50 border border-slate-200 hover:border-indigo-200 text-indigo-600 rounded-lg text-[11px] font-black transition-colors"
-                          >
-                            + 소단원 추가
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleMoveMajorUnit(maj.id, 'up')}
-                            disabled={majIdx === 0}
-                            className="p-1 text-slate-400 hover:text-slate-700 disabled:opacity-20"
-                            title="위로 이동"
-                          >
-                            <ArrowUp size={12} />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleMoveMajorUnit(maj.id, 'down')}
-                            disabled={majIdx === currentTextbook.major_units.length - 1}
-                            className="p-1 text-slate-400 hover:text-slate-700 disabled:opacity-20"
-                            title="아래로 이동"
-                          >
-                            <ArrowDown size={12} />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setMajorModalMode('edit');
-                              setMajorModalName(maj.name);
-                              setTargetMajorForEdit(maj);
-                              setIsMajorModalOpen(true);
-                            }}
-                            className="p-1 text-slate-400 hover:text-slate-700"
-                            title="대단원명 수정"
-                          >
-                            <Edit3 size={12} />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteMajorUnit(maj)}
-                            className="p-1 text-slate-400 hover:text-rose-600"
-                            title="대단원 삭제"
-                          >
-                            <Trash2 size={12} />
-                          </button>
-                        </div>
-                      </div>
-
-                      {/* 하위 소단원 목록 */}
-                      {!isMajorCollapsed && (
-                        <div className="p-3 space-y-3 bg-slate-50/30">
-                          {(!maj.minor_units || maj.minor_units.length === 0) ? (
-                            <div className="text-center py-4 text-xs text-slate-400">
-                              등록된 소단원이 없습니다. [+ 소단원 추가] 버튼을 눌러주세요.
-                            </div>
-                          ) : (
-                            maj.minor_units.map((min, minIdx) => {
-                              const isTargetActive = activeTargetMinorId === min.id;
-                              const mappedQuestions = currentTextbookItems
-                                .filter((i) => i.minor_unit_id === min.id)
-                                .sort((a, b) => (a.order_index || 0) - (b.order_index || 0));
-
-                              return (
-                                <div
-                                  key={min.id}
-                                  className={`rounded-xl border transition-all p-3 space-y-2 ${
-                                    isTargetActive
-                                      ? 'border-2 border-indigo-500 bg-indigo-50/50 shadow-md shadow-indigo-100/50'
-                                      : 'border-slate-200 bg-white hover:border-slate-300'
-                                  }`}
-                                >
-                                  {/* 소단원 헤더 바 */}
-                                  <div className="flex items-center justify-between gap-2">
-                                    <div
-                                      className="flex items-center gap-2 min-w-0 flex-1 cursor-pointer select-none"
-                                      onClick={() => {
-                                        setActiveTargetMajorId(maj.id);
-                                        setActiveTargetMinorId(min.id);
-                                      }}
-                                    >
-                                      <span className="text-[11px] font-black text-indigo-700 bg-indigo-100 px-2 py-0.5 rounded-md shrink-0">
-                                        소단원 {minIdx + 1}
-                                      </span>
-                                      <span className="font-black text-slate-800 text-xs truncate">
-                                        {min.name}
-                                      </span>
-
-                                      {isTargetActive ? (
-                                        <span className="text-[10px] font-black bg-indigo-600 text-white px-2 py-0.5 rounded-md flex items-center gap-1 shadow-2xs shrink-0">
-                                          <Sparkles size={10} />
-                                          <span>매핑 타깃 선택됨</span>
-                                        </span>
-                                      ) : (
-                                        <span className="text-[10px] text-slate-400 hover:text-indigo-600 underline font-bold shrink-0">
-                                          (클릭하여 타깃 지정)
-                                        </span>
-                                      )}
-                                    </div>
-
-                                    <div className="flex items-center gap-1 shrink-0">
-                                      <span className="text-xs font-black text-slate-500 bg-slate-100 px-2 py-0.5 rounded-md">
-                                        {mappedQuestions.length}문항
-                                      </span>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleMoveMinorUnit(maj.id, min.id, 'up')}
-                                        disabled={minIdx === 0}
-                                        className="p-1 text-slate-300 hover:text-slate-600 disabled:opacity-20"
-                                      >
-                                        <ArrowUp size={11} />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleMoveMinorUnit(maj.id, min.id, 'down')}
-                                        disabled={minIdx === maj.minor_units.length - 1}
-                                        className="p-1 text-slate-300 hover:text-slate-600 disabled:opacity-20"
-                                      >
-                                        <ArrowDown size={11} />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          setMinorModalMode('edit');
-                                          setMinorModalName(min.name);
-                                          setTargetMinorForEdit(min);
-                                          setParentMajorForMinor(maj.id);
-                                          setIsMinorModalOpen(true);
-                                        }}
-                                        className="p-1 text-slate-400 hover:text-slate-700"
-                                        title="소단원명 수정"
-                                      >
-                                        <Edit3 size={11} />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleDeleteMinorUnit(maj.id, min)}
-                                        className="p-1 text-slate-400 hover:text-rose-600"
-                                        title="소단원 삭제"
-                                      >
-                                        <Trash2 size={11} />
-                                      </button>
-                                    </div>
-                                  </div>
-
-                                  {/* 소단원에 담긴 문제 리스트 */}
-                                  {mappedQuestions.length > 0 ? (
-                                    <div className="space-y-1.5 pt-2 border-t border-slate-200/80">
-                                      {mappedQuestions.map((q, qIdx) => (
-                                        <div
-                                          key={q.id}
-                                          className="flex items-center justify-between p-2 rounded-xl bg-white border border-slate-200/80 hover:border-slate-300 text-xs transition-colors"
-                                        >
-                                          <div className="flex items-center gap-2 min-w-0 flex-1">
-                                            <span className="w-5 h-5 rounded-md bg-indigo-50 text-indigo-700 font-black text-[10px] flex items-center justify-center shrink-0 border border-indigo-100">
-                                              {qIdx + 1}
-                                            </span>
-                                            <span className="font-bold text-slate-800 truncate">
-                                              {q.name}
-                                            </span>
-                                            {q.folder_name && (
-                                              <span className="text-[10px] text-slate-400 bg-slate-100 px-1.5 py-0.5 rounded shrink-0">
-                                                {q.folder_name}
-                                              </span>
-                                            )}
-                                          </div>
-
-                                          <div className="flex items-center gap-1 shrink-0">
-                                            <button
-                                              type="button"
-                                              onClick={() => handlePreviewFile(q.drive_id)}
-                                              className="p-1 text-slate-400 hover:text-indigo-600 hover:bg-slate-50 rounded"
-                                              title="미리보기"
-                                            >
-                                              <Eye size={12} />
-                                            </button>
-                                            <button
-                                              type="button"
-                                              onClick={() => handleMoveItemInMinor(min.id, q.id, 'up')}
-                                              disabled={qIdx === 0}
-                                              className="p-1 text-slate-300 hover:text-slate-600 disabled:opacity-20"
-                                              title="순서 위로"
-                                            >
-                                              <ArrowUp size={11} />
-                                            </button>
-                                            <button
-                                              type="button"
-                                              onClick={() => handleMoveItemInMinor(min.id, q.id, 'down')}
-                                              disabled={qIdx === mappedQuestions.length - 1}
-                                              className="p-1 text-slate-300 hover:text-slate-600 disabled:opacity-20"
-                                              title="순서 아래로"
-                                            >
-                                              <ArrowDown size={11} />
-                                            </button>
-                                            <button
-                                              type="button"
-                                              onClick={() => handleDeleteItem(q.id)}
-                                              className="p-1 text-slate-400 hover:text-rose-600"
-                                              title="교재에서 제외"
-                                            >
-                                              <Trash2 size={12} />
-                                            </button>
-                                          </div>
-                                        </div>
-                                      ))}
-                                    </div>
-                                  ) : (
-                                    <div className="text-[11px] text-slate-400 text-center py-3 bg-slate-50/80 rounded-lg border border-dashed border-slate-200">
-                                      {isTargetActive ? (
-                                        <span className="text-indigo-600 font-bold">
-                                          👈 좌측 원천 라이브러리에서 문제를 체크하고 추출 버튼을 누르면 이곳에 담깁니다.
-                                        </span>
-                                      ) : (
-                                        <span>수록된 문항이 없습니다. (단원을 클릭하여 타깃으로 지정하세요)</span>
-                                      )}
-                                    </div>
-                                  )}
-                                </div>
-                              );
-                            })
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })
               )}
-
-              {/* 대단원 추가 버튼 */}
-              <button
-                type="button"
-                onClick={() => {
-                  setMajorModalMode('create');
-                  setMajorModalName('');
-                  setIsMajorModalOpen(true);
-                }}
-                className="w-full py-3 bg-white hover:bg-slate-50 border-2 border-dashed border-slate-300 hover:border-indigo-400 text-slate-600 hover:text-indigo-600 rounded-2xl font-black text-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer"
-              >
-                <Plus size={15} />
-                <span>+ 새 대단원 추가하기</span>
-              </button>
-            </div>
+            </>
           )}
         </div>
       </div>
@@ -1758,12 +2206,12 @@ export default function TextbookDataManagerMain() {
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <h3 className="text-lg font-black text-slate-800 flex items-center gap-2">
                 <BookOpen size={20} className="text-indigo-600" />
-                <span>{bookModalMode === 'create' ? '새 교재 등록' : '교재 정보 수정'}</span>
+                <span>{bookModalMode === 'create' ? '수동 새 교재 등록' : '교재 정보 수정'}</span>
               </h3>
               <button
                 type="button"
                 onClick={() => setIsBookModalOpen(false)}
-                className="text-slate-400 hover:text-slate-700 font-bold text-lg"
+                className="text-slate-400 hover:text-slate-700 font-bold text-lg cursor-pointer"
               >
                 ✕
               </button>
@@ -1776,7 +2224,7 @@ export default function TextbookDataManagerMain() {
                 </label>
                 <input
                   type="text"
-                  placeholder="예: [중2] 2026 내신대비 마스터 수학(상)"
+                  placeholder="예: [고1] 2026 내신대비 마스터 공통수학1"
                   value={bookModalName}
                   onChange={(e) => setBookModalName(e.target.value)}
                   className="w-full px-3.5 py-2.5 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:outline-none focus:border-indigo-600"
@@ -1801,9 +2249,7 @@ export default function TextbookDataManagerMain() {
               </div>
 
               <div>
-                <label className="text-xs font-black text-slate-700 mb-1 block">
-                  교재 설명 / 부제 (선택)
-                </label>
+                <label className="text-xs font-black text-slate-700 mb-1 block">교재 설명 / 부제 (선택)</label>
                 <textarea
                   rows={3}
                   placeholder="예: 1학기 중간고사 대비 완성형 단원별 교재"
@@ -1818,7 +2264,7 @@ export default function TextbookDataManagerMain() {
               <button
                 type="button"
                 onClick={() => setIsBookModalOpen(false)}
-                className="px-4 py-2.5 border border-slate-200 rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-50 transition-colors"
+                className="px-4 py-2.5 border border-slate-200 rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-50 cursor-pointer"
               >
                 취소
               </button>
@@ -1836,32 +2282,30 @@ export default function TextbookDataManagerMain() {
         </div>
       )}
 
-      {/* ── 대단원 모달 ── */}
-      {isMajorModalOpen && (
+      {/* ── 범용 단원 추가/수정 모달 ── */}
+      {isUnitModalOpen && (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-3xl p-6 max-w-md w-full shadow-2xl space-y-4 animate-in zoom-in-95 duration-150">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <h3 className="text-base font-black text-slate-800">
-                {majorModalMode === 'create' ? '새 대단원 추가' : '대단원명 수정'}
+                {unitModalMode === 'create' ? `새 [${unitModalDepthLabel}] 단원 추가` : `[${unitModalDepthLabel}] 단원명 수정`}
               </h3>
               <button
                 type="button"
-                onClick={() => setIsMajorModalOpen(false)}
-                className="text-slate-400 hover:text-slate-700 font-bold"
+                onClick={() => setIsUnitModalOpen(false)}
+                className="text-slate-400 hover:text-slate-700 font-bold cursor-pointer"
               >
                 ✕
               </button>
             </div>
 
             <div>
-              <label className="text-xs font-black text-slate-700 mb-1 block">
-                대단원명
-              </label>
+              <label className="text-xs font-black text-slate-700 mb-1 block">단원명</label>
               <input
                 type="text"
-                placeholder="예: Ⅰ. 유리수와 순환소수"
-                value={majorModalName}
-                onChange={(e) => setMajorModalName(e.target.value)}
+                placeholder="예: 01 다항식의 연산"
+                value={unitModalName}
+                onChange={(e) => setUnitModalName(e.target.value)}
                 className="w-full px-3.5 py-2.5 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:outline-none focus:border-indigo-600"
               />
             </div>
@@ -1869,66 +2313,14 @@ export default function TextbookDataManagerMain() {
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
               <button
                 type="button"
-                onClick={() => setIsMajorModalOpen(false)}
-                className="px-4 py-2 border border-slate-200 rounded-xl text-xs font-bold text-slate-600"
+                onClick={() => setIsUnitModalOpen(false)}
+                className="px-4 py-2 border border-slate-200 rounded-xl text-xs font-bold text-slate-600 cursor-pointer"
               >
                 취소
               </button>
               <button
                 type="button"
-                onClick={handleSaveMajorModal}
-                disabled={actionLoading}
-                className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black shadow-xs flex items-center gap-1 cursor-pointer"
-              >
-                {actionLoading && <Loader2 size={13} className="animate-spin" />}
-                <span>저장</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ── 소단원 모달 ── */}
-      {isMinorModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl p-6 max-w-md w-full shadow-2xl space-y-4 animate-in zoom-in-95 duration-150">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-              <h3 className="text-base font-black text-slate-800">
-                {minorModalMode === 'create' ? '새 소단원 추가' : '소단원명 수정'}
-              </h3>
-              <button
-                type="button"
-                onClick={() => setIsMinorModalOpen(false)}
-                className="text-slate-400 hover:text-slate-700 font-bold"
-              >
-                ✕
-              </button>
-            </div>
-
-            <div>
-              <label className="text-xs font-black text-slate-700 mb-1 block">
-                소단원명
-              </label>
-              <input
-                type="text"
-                placeholder="예: 01. 유리수와 소수"
-                value={minorModalName}
-                onChange={(e) => setMinorModalName(e.target.value)}
-                className="w-full px-3.5 py-2.5 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:outline-none focus:border-indigo-600"
-              />
-            </div>
-
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
-              <button
-                type="button"
-                onClick={() => setIsMinorModalOpen(false)}
-                className="px-4 py-2 border border-slate-200 rounded-xl text-xs font-bold text-slate-600"
-              >
-                취소
-              </button>
-              <button
-                type="button"
-                onClick={handleSaveMinorModal}
+                onClick={handleSaveUnitModal}
                 disabled={actionLoading}
                 className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black shadow-xs flex items-center gap-1 cursor-pointer"
               >
@@ -1951,13 +2343,13 @@ export default function TextbookDataManagerMain() {
                   <span>목차 텍스트 일괄 붙여넣기 생성</span>
                 </h3>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  한글(HWP)이나 엑셀의 목차 텍스트를 복사해 붙여넣으면 대단원과 소단원을 한번에 생성합니다.
+                  한글(HWP)이나 엑셀의 목차 텍스트를 복사해 붙여넣으면 대단원과 하위 단원을 한번에 생성합니다.
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setIsBatchOutlineOpen(false)}
-                className="text-slate-400 hover:text-slate-700 font-bold"
+                className="text-slate-400 hover:text-slate-700 font-bold cursor-pointer"
               >
                 ✕
               </button>
@@ -1986,7 +2378,7 @@ export default function TextbookDataManagerMain() {
               <button
                 type="button"
                 onClick={() => setIsBatchOutlineOpen(false)}
-                className="px-4 py-2 border border-slate-200 rounded-xl text-xs font-bold text-slate-600"
+                className="px-4 py-2 border border-slate-200 rounded-xl text-xs font-bold text-slate-600 cursor-pointer"
               >
                 취소
               </button>
@@ -2029,14 +2421,11 @@ export default function TextbookDataManagerMain() {
                   <Loader2 size={36} className="animate-spin text-indigo-600" />
                 </div>
               )}
-              {previewHtml && (
-                <iframe srcDoc={previewHtml} className="w-full h-full border-0 rounded-2xl" title="Preview" />
-              )}
+              {previewHtml && <iframe srcDoc={previewHtml} className="w-full h-full border-0 rounded-2xl" title="Preview" />}
             </div>
           </div>
         </div>
       )}
-
     </div>
   );
 }
