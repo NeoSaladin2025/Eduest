@@ -20,7 +20,7 @@ import {
   renameUnitInTree,
   toLegacyMajorUnits,
 } from "@/lib/textbookTreeUtils";
-import { requireMenuPermission } from "@/lib/teacherPermissionServer";
+import { requireAnyMenuPermission, requireMenuPermission } from "@/lib/teacherPermissionServer";
 
 const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -143,7 +143,10 @@ function enrichUnitsWithCounts(
 // GET: 교재 목록 및 아이템 조회 (학년 필터 지원)
 export async function GET(req: NextRequest) {
   try {
-    const auth = await requireMenuPermission("textbookdatamgr", "read");
+    const auth = await requireAnyMenuPermission([
+      { menuId: "textbookdatamgr", required: "read" },
+      { menuId: "textbookpubmgr", required: "read" },
+    ]);
     if (!auth.ok) return auth.response;
 
     const { searchParams } = new URL(req.url);

@@ -43,6 +43,7 @@ import StudentViewManagerMain from './studentviewmanager/main';
 import ExamManagerMain from './exammgr/main';
 import TestDataManagerMain from './testdatamgr/main';
 import TextbookDataManagerMain from './textbookmgr/main';
+import TextbookPublishManagerMain from './textbookpubmgr/main';
 import ReviewManagerMain from './reviewmgr/main';
 import MonitoringCenterMain from './monitoring/main';
 import LibraryDeepAnalysisMain from './deep-analysis/LibraryDeepAnalysisMain';
@@ -322,6 +323,12 @@ export default function TeacherAdminPage() {
           label: '테스트자료 DB 구축', 
           desc: '원천 문항 데이터 선별 및 시험 DB', 
           icon: <Layers size={15} /> 
+        },
+        {
+          id: 'textbookpubmgr',
+          label: '교재 생성 및 배정',
+          desc: '교재 DB 기반 맞춤·믹스 교재 생성 및 학년 무관 배정',
+          icon: <BookOpen size={15} className="text-purple-600" />
         },
         {
           id: 'textbookdatamgr',
@@ -753,6 +760,13 @@ export default function TeacherAdminPage() {
           {activeMenu === 'exammgr' && hasReadAccess(permissions.exammgr) && (
             <div className="w-full h-full bg-slate-50 overflow-y-auto">
               <ExamManagerMain onNavigate={(menu: string) => navigateToMenu(menu)} />
+            </div>
+          )}
+
+          {/* ✅ 교재 생성 및 배정 (DB 기반 맞춤·믹스 교재 발행 및 학년 무관 배정) */}
+          {activeMenu === 'textbookpubmgr' && hasReadAccess(permissions.textbookpubmgr) && (
+            <div className="w-full h-full bg-slate-50 overflow-y-auto">
+              <TextbookPublishManagerMain canEdit={hasWriteAccess(permissions.textbookpubmgr)} />
             </div>
           )}
 

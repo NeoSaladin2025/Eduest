@@ -9,6 +9,7 @@ export type TeacherMenuId =
   | 'reviewmgr'
   | 'exammgr'
   | 'testdatamgr'
+  | 'textbookpubmgr'
   | 'textbookdatamgr'
   | 'schedule'
   | 'videomgr'
@@ -29,6 +30,7 @@ export const ALL_TEACHER_MENU_IDS: TeacherMenuId[] = [
   'reviewmgr',
   'exammgr',
   'testdatamgr',
+  'textbookpubmgr',
   'textbookdatamgr',
   'schedule',
   'videomgr',
@@ -122,6 +124,11 @@ export const MENU_PERMISSION_TREE: PermissionMenuTreeNode[] = [
         id: 'testdatamgr',
         label: '테스트자료 DB 구축',
         desc: '원천 문항 데이터 선별 및 시험 DB',
+      },
+      {
+        id: 'textbookpubmgr',
+        label: '교재 생성 및 배정',
+        desc: '교재 DB 기반 맞춤·믹스 교재 생성 및 학년 무관 학생 배정',
       },
       {
         id: 'textbookdatamgr',

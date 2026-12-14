@@ -23,6 +23,7 @@ interface MenuConfig {
   homework: boolean;
   review: boolean;
   library: boolean;
+  textbook: boolean;
   video: boolean;
 }
 
@@ -32,6 +33,7 @@ const DEFAULT_CONFIG: MenuConfig = {
   homework: true,
   review: true,
   library: true,
+  textbook: true,
   video: true,
 };
 
@@ -118,7 +120,7 @@ export default function StudentViewManagerMain({ canEdit = true }: { canEdit?: b
   // 전체 켜기
   const handleSelectAll = () => {
     if (!canEdit) return;
-    const allOn: MenuConfig = { test: true, test2: true, homework: true, review: true, library: true, video: true };
+    const allOn: MenuConfig = { test: true, test2: true, homework: true, review: true, library: true, textbook: true, video: true };
     setConfig(allOn);
     saveConfig(allOn);
   };
@@ -176,6 +178,17 @@ export default function StudentViewManagerMain({ canEdit = true }: { canEdit?: b
       badgeColor: 'bg-indigo-100 text-indigo-700 border-indigo-200',
       previewIcon: <Library size={18} />,
       previewActiveStyle: 'bg-indigo-600 text-white shadow-xl scale-105',
+    },
+    {
+      id: 'textbook' as keyof MenuConfig,
+      name: '내 교재',
+      korLabel: '배정 교재 학습',
+      desc: '선생님이 배정한 맞춤·믹스 교재 단원별 학습 및 해설 열람',
+      icon: <BookOpen size={22} className="text-emerald-500" />,
+      activeColor: 'bg-emerald-500/10 border-emerald-500 text-emerald-600',
+      badgeColor: 'bg-emerald-100 text-emerald-700 border-emerald-200',
+      previewIcon: <BookOpen size={18} />,
+      previewActiveStyle: 'bg-emerald-600 text-white shadow-xl scale-105',
     },
     {
       id: 'video' as keyof MenuConfig,

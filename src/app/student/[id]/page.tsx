@@ -9,6 +9,7 @@ import StudentHomeworkView from './StudentHomeworkView';
 import StudentReviewExplorer from './StudentReviewExplorer';
 import StudentTest2View from './StudentTest2View';
 import StudentVideoView from './StudentVideoView';
+import StudentTextbookView from './StudentTextbookView';
 import { StudentReviewData, ReviewItem, ReviewFolder } from './types';
 import { supabase } from '@/lib/supabase';
 import { getProctoringChannel, subscribeProctoringRoom } from '@/lib/proctoringRoom';
@@ -32,6 +33,7 @@ interface StudentMenuConfig {
   homework: boolean;
   review: boolean;
   library: boolean;
+  textbook: boolean;
   video: boolean;
 }
 
@@ -41,6 +43,7 @@ const DEFAULT_MENU_CONFIG: StudentMenuConfig = {
   homework: true,
   review: true,
   library: true,
+  textbook: true,
   video: true,
 };
 
@@ -116,7 +119,7 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
     extractNumber 
   } = useStudentData(resolvedParams.id);
 
-  const [mode, setMode] = useState<'test' | 'homework' | 'review' | 'library' | 'video'>('review');
+  const [mode, setMode] = useState<'test' | 'homework' | 'review' | 'library' | 'textbook' | 'video'>('review');
   const [isTesting, setIsTesting] = useState(false);
   const [currentPath, setCurrentPath] = useState<any[]>([]);
   const [displayLibrary, setDisplayLibrary] = useState<any[]>([]);
@@ -239,7 +242,7 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
     const cached = localStorage.getItem('eduest_student_menu_config');
     if (cached) {
       try {
-        setMenuConfig(JSON.parse(cached));
+        setMenuConfig({ ...DEFAULT_MENU_CONFIG, ...JSON.parse(cached) });
       } catch (e) {}
     }
 
@@ -272,6 +275,7 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
               homework: parsed.homework ?? true,
               review: parsed.review ?? true,
               library: parsed.library ?? true,
+              textbook: parsed.textbook ?? true,
               video: parsed.video ?? true,
             };
             setMenuConfig(cfg);
@@ -475,6 +479,13 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
       return {
         title: '유용한 영상강의 시청 중',
         subDetail: '동영상 학습',
+      };
+    }
+
+    if (mode === 'textbook') {
+      return {
+        title: '내 교재 학습 중',
+        subDetail: '배정 교재 열람',
       };
     }
 
@@ -1559,6 +1570,7 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
         homework: '숙제(Homework)',
         review: '복습(Review)',
         library: '라이브러리(Library)',
+        textbook: '내 교재',
         video: '유용한 영상강의',
         test: '시험(Test)',
       };
@@ -1860,6 +1872,16 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
                     <Library size={14} /> Library
                   </button>
                 )}
+                {menuConfig.textbook && (
+                  <button
+                    onClick={() => handleSafeChangeMode('textbook')}
+                    className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-black transition-all cursor-pointer ${
+                      (mode as string) === 'textbook' ? 'bg-emerald-600 text-white shadow-lg' : 'text-slate-400 hover:text-white hover:bg-white/5'
+                    }`}
+                  >
+                    <BookOpen size={14} /> 내 교재
+                  </button>
+                )}
                 {menuConfig.video && (
                   <button
                     onClick={() => handleSafeChangeMode('video')}
@@ -1965,6 +1987,11 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
                   <Library size={18}/> Library
                 </button>
               )}
+              {menuConfig.textbook && (
+                <button onClick={() => changeMode('textbook')} className={`flex items-center gap-3 px-6 md:px-10 py-4 md:py-5 rounded-[24px] text-xs font-black uppercase tracking-widest transition-all ${mode === 'textbook' ? 'bg-emerald-600 text-white shadow-xl scale-105' : 'text-slate-500 hover:text-white'}`}>
+                  <BookOpen size={18}/> 내 교재
+                </button>
+              )}
               {menuConfig.video && (
                 <button onClick={() => changeMode('video')} className={`flex items-center gap-3 px-6 md:px-10 py-4 md:py-5 rounded-[24px] text-xs font-black uppercase tracking-widest transition-all ${mode === 'video' ? 'bg-rose-600 text-white shadow-xl scale-105' : 'text-slate-500 hover:text-white'}`}>
                   <PlaySquare size={18}/> 유용한 영상강의
@@ -2016,6 +2043,12 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
                 reviewData={reviewData}
                 onUpdateReviewData={saveReviewData}
                 onOpenFileForReview={handleOpenFileForReview}
+              />
+            ) : mode === 'textbook' ? (
+              <StudentTextbookView
+                studentId={student?.id}
+                studentName={student?.name}
+                studentGrade={student?.grade}
               />
             ) : mode === 'video' ? (
               /* 🌟 [사용자 요청] 유용한 영상강의 (인강 시청 & 학년별/태그별 탐색) */
