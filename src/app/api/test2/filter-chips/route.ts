@@ -187,6 +187,7 @@ export async function GET() {
     const auth = await requireAnyMenuPermission([
       { menuId: "exammgr", required: "read" },
       { menuId: "students", required: "read" },
+      { menuId: "textbookanalytics", required: "read" },
     ]);
     if (!auth.ok) return auth.response;
 

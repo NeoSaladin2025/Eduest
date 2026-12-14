@@ -312,8 +312,8 @@ export default function TeacherAdminPage() {
         },
         {
           id: 'textbookanalytics',
-          label: '학생별 교재 분석',
-          desc: '교재별 5색 바둑판 분석 · 취약 문항 학습지 제작 및 출력',
+          label: '학생별 교재 및 학습지',
+          desc: '교재 관리 · 학습지 배포/제출시점/점수 관리 · 오답 보물회수',
           icon: <LayoutDashboard size={15} className="text-indigo-600" />
         },
       ],

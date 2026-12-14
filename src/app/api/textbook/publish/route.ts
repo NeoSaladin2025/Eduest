@@ -10,7 +10,15 @@ import {
 } from '@/lib/textbookPublishTypes';
 import { TextbookUnit } from '@/lib/textbookTypes';
 import { getMaxDepthOfUnits, recomputeUnitCodes } from '@/lib/textbookTreeUtils';
-import { getStudentLedgerForTeacherDb } from '@/lib/studentQuestionLedger';
+import {
+  getSingleStudentQuestionDetailDb,
+  getStudentLedgerForTeacherDb,
+} from '@/lib/studentQuestionLedger';
+import {
+  getExamPaperByIdDb,
+  getSubmissionByStudentAndExamDb,
+  isResetArchiveSubmission,
+} from '@/lib/test2DbStore';
 import { requireAnyMenuPermission, requireMenuPermission } from '@/lib/teacherPermissionServer';
 
 const supabase = createClient(
@@ -161,44 +169,171 @@ export async function GET(req: NextRequest) {
       });
     }
 
-    // 2. 교사 학생별 교재 분석 조회 (로컬 캐시 최신화 지원)
+    // 2. 교사 학생별 교재 및 학습지 조회 (교재 공용 캐시 + 학생 1명 원장 차등 최신화 + 학습지 요약)
     if (mode === 'teacher_analytics' && studentId) {
       const auth = await requireMenuPermission('textbookanalytics', 'read');
       if (!auth.ok) return auth.response;
 
-      const [{ data: assignRows, error: aErr }, ledgerResult] = await Promise.all([
+      const cachedBooksParam = searchParams.get('cachedBooks') || '';
+      const cachedBookVersionMap = new Map<string, string>();
+      if (cachedBooksParam) {
+        cachedBooksParam.split(',').forEach((pair) => {
+          const idx = pair.indexOf(':');
+          if (idx > 0) {
+            cachedBookVersionMap.set(pair.slice(0, idx), pair.slice(idx + 1));
+          }
+        });
+      }
+
+      const [
+        { data: assignRows, error: aErr },
+        ledgerResult,
+        { data: worksheetRows, error: wErr },
+      ] = await Promise.all([
         supabase
           .from('textbook_assignments')
           .select('*')
           .eq('student_id', studentId)
           .order('assigned_at', { ascending: false }),
-        getStudentLedgerForTeacherDb(studentId, since),
+        getStudentLedgerForTeacherDb(studentId, since, { includeRecentEvents: false }),
+        supabase
+          .from('exam_papers')
+          .select(
+            'id, title, grade, duration_min, assigned_student_ids, target_student_id, parent_exam_id, is_wrong_review, is_treasure_hunt, question_count, created_at, updated_at, paper_category, filter_chip_ids:payload->filter_chip_ids, treasure_config:payload->treasure_config, wrong_round:payload->wrong_round, base_exam_title:payload->base_exam_title, is_twin_variant:payload->is_twin_variant'
+          )
+          .eq('paper_category', 'worksheet')
+          .or(`assigned_student_ids.cs.${JSON.stringify([studentId])},target_student_id.eq.${studentId}`)
+          .order('created_at', { ascending: false }),
       ]);
 
       if (aErr) throw new Error(`배정 목록 조회 실패: ${aErr.message}`);
+      if (wErr) throw new Error(`학습지 목록 조회 실패: ${wErr.message}`);
 
       const bookIds = Array.from(
         new Set((assignRows || []).map((a: any) => a.published_textbook_id).filter(Boolean))
       );
 
       let books: PublishedTextbook[] = [];
+      let cachedBookRefs: Array<{ id: string; updated_at: string }> = [];
+
       if (bookIds.length > 0) {
-        const { data: bookRows, error: bErr } = await supabase
+        const { data: metaRows, error: mErr } = await supabase
           .from('published_textbooks')
-          .select('*')
-          .in('id', bookIds)
-          .order('created_at', { ascending: false });
-        if (bErr) throw new Error(`교재 상세 조회 실패: ${bErr.message}`);
-        books = (bookRows || []).map((r: any) => mapBookRow(r, true));
+          .select('id, updated_at')
+          .in('id', bookIds);
+        if (mErr) throw new Error(`교재 버전 조회 실패: ${mErr.message}`);
+
+        const staleIds: string[] = [];
+        for (const mr of metaRows || []) {
+          cachedBookRefs.push({ id: mr.id, updated_at: mr.updated_at });
+          const clientVer = cachedBookVersionMap.get(mr.id);
+          if (!clientVer || clientVer !== mr.updated_at) {
+            staleIds.push(mr.id);
+          }
+        }
+
+        if (staleIds.length > 0) {
+          const { data: bookRows, error: bErr } = await supabase
+            .from('published_textbooks')
+            .select('*')
+            .in('id', staleIds)
+            .order('created_at', { ascending: false });
+          if (bErr) throw new Error(`교재 상세 조회 실패: ${bErr.message}`);
+          books = (bookRows || []).map((r: any) => mapBookRow(r, true));
+        }
       }
+
+      const worksheetIds = (worksheetRows || []).map((w: any) => w.id).filter(Boolean);
+      const subSummaryMap = new Map<string, any>();
+      if (worksheetIds.length > 0) {
+        const { data: subRows, error: sErr } = await supabase
+          .from('student_exam_submission_summaries')
+          .select('*')
+          .eq('student_id', studentId)
+          .in('exam_id', worksheetIds);
+        if (!sErr && Array.isArray(subRows)) {
+          for (const row of subRows) {
+            if (!isResetArchiveSubmission(row)) {
+              subSummaryMap.set(row.exam_id, row);
+            }
+          }
+        }
+      }
+
+      const worksheets = (worksheetRows || []).map((w: any) => {
+        const sub = subSummaryMap.get(w.id);
+        return {
+          id: w.id,
+          title: w.title,
+          grade: w.grade || '공통',
+          duration_min: typeof w.duration_min === 'number' ? w.duration_min : 0,
+          question_count: typeof w.question_count === 'number' ? w.question_count : 0,
+          created_at: w.created_at,
+          updated_at: w.updated_at,
+          is_wrong_review: Boolean(w.is_wrong_review),
+          is_treasure_hunt: Boolean(w.is_treasure_hunt),
+          paper_category: 'worksheet' as const,
+          parent_exam_id: w.parent_exam_id || null,
+          wrong_round: typeof w.wrong_round === 'number' ? w.wrong_round : null,
+          base_exam_title: w.base_exam_title || null,
+          is_twin_variant: typeof w.is_twin_variant === 'boolean' ? w.is_twin_variant : null,
+          filter_chip_ids: Array.isArray(w.filter_chip_ids) ? w.filter_chip_ids : [],
+          treasure_config: w.treasure_config || undefined,
+          is_submitted: Boolean(sub),
+          submission: sub
+            ? {
+                submitted_at: sub.submitted_at,
+                score: Number(sub.score) || 0,
+                correct_count: Number(sub.correct_count) || 0,
+                total_questions: Number(sub.total_questions) || 0,
+                has_pending_review: Boolean(sub.has_pending_review),
+                pending_count: Number(sub.pending_count) || 0,
+                current_round: Number(sub.current_round) || 1,
+                completed_rounds: Number(sub.completed_rounds) || 1,
+                round_history: Array.isArray(sub.round_history) ? sub.round_history : [],
+              }
+            : null,
+        };
+      });
 
       return NextResponse.json({
         success: true,
         textbooks: books,
+        bookRefs: cachedBookRefs,
         assignments: assignRows || [],
         ledger: ledgerResult,
+        worksheets,
         syncedAt: new Date().toISOString(),
       });
+    }
+
+    // 2-1. 단일 문항 상세 이력(recent_events) 지연 조회 (~1KB)
+    if (mode === 'teacher_question_detail' && studentId) {
+      const auth = await requireMenuPermission('textbookanalytics', 'read');
+      if (!auth.ok) return auth.response;
+
+      const driveId = searchParams.get('driveId') || '';
+      const detail = await getSingleStudentQuestionDetailDb(studentId, driveId);
+      return NextResponse.json({ success: true, detail });
+    }
+
+    // 2-2. 단일 학습지 정오답·인쇄·보물회수 생성용 상세 조회 (클릭 시 1건만 로드)
+    if (mode === 'teacher_worksheet_detail' && studentId) {
+      const auth = await requireMenuPermission('textbookanalytics', 'read');
+      if (!auth.ok) return auth.response;
+
+      const examId = searchParams.get('examId') || '';
+      if (!examId) {
+        return NextResponse.json({ success: false, error: 'examId가 필요합니다.' }, { status: 400 });
+      }
+      const [exam, submission] = await Promise.all([
+        getExamPaperByIdDb(examId),
+        getSubmissionByStudentAndExamDb(studentId, examId),
+      ]);
+      if (!exam) {
+        return NextResponse.json({ success: false, error: '학습지를 찾을 수 없습니다.' }, { status: 404 });
+      }
+      return NextResponse.json({ success: true, exam, submission });
     }
 
     // 3. 단일 교재 전체(items 포함) 조회

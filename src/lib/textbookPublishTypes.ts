@@ -79,5 +79,37 @@ export interface StudentQuestionStatClient {
   last_is_correct: boolean | null;
   last_solved_at: string | null;
   recent_events: LedgerSolveEventClient[];
+  recent_events_loaded?: boolean;
+}
+
+export interface TeacherWorksheetSummary {
+  id: string;
+  title: string;
+  grade: string;
+  duration_min: number;
+  question_count: number;
+  created_at: string;
+  updated_at: string;
+  is_wrong_review?: boolean;
+  is_treasure_hunt?: boolean;
+  paper_category: 'worksheet';
+  parent_exam_id?: string | null;
+  wrong_round?: number | null;
+  base_exam_title?: string | null;
+  is_twin_variant?: boolean | null;
+  filter_chip_ids: string[];
+  treasure_config?: any;
+  is_submitted: boolean;
+  submission: {
+    submitted_at: string;
+    score: number;
+    correct_count: number;
+    total_questions: number;
+    has_pending_review: boolean;
+    pending_count: number;
+    current_round: number;
+    completed_rounds: number;
+    round_history: any[];
+  } | null;
 }
 

@@ -2173,9 +2173,9 @@ export default function StudentManagerMain({
                               onOpenStudentAnalytics(student.id);
                             }}
                             className="flex items-center gap-1 px-2.5 py-1.5 bg-purple-50 hover:bg-purple-100 border border-purple-200/80 rounded-xl text-purple-700 font-black text-xs transition-all cursor-pointer"
-                            title="학생별 교재 바둑판 분석 바로가기"
+                            title="학생별 교재 및 학습지 바로가기"
                           >
-                            <span>교재 분석</span>
+                            <span>교재·학습지</span>
                           </button>
                         )}
                       </div>

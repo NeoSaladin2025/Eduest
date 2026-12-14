@@ -348,7 +348,10 @@ export async function PUT(req: NextRequest) {
 // PATCH: 일괄 배정 / 일괄 필터칩 변경 (선택된 ID 행만 부분 업데이트)
 export async function PATCH(req: NextRequest) {
   try {
-    const auth = await requireMenuPermission("exammgr", "write");
+    const auth = await requireAnyMenuPermission([
+      { menuId: "exammgr", required: "write" },
+      { menuId: "textbookanalytics", required: "write" },
+    ]);
     if (!auth.ok) return auth.response;
 
     const body = await req.json();
@@ -444,7 +447,10 @@ export async function PATCH(req: NextRequest) {
 // DELETE: 시험지 삭제 및 연동된 제출 기록 / 구글 드라이브 인증샷 일괄 삭제
 export async function DELETE(req: NextRequest) {
   try {
-    const auth = await requireMenuPermission("exammgr", "write");
+    const auth = await requireAnyMenuPermission([
+      { menuId: "exammgr", required: "write" },
+      { menuId: "textbookanalytics", required: "write" },
+    ]);
     if (!auth.ok) return auth.response;
 
     const { searchParams } = new URL(req.url);
@@ -452,6 +458,15 @@ export async function DELETE(req: NextRequest) {
 
     if (!examId) {
       return NextResponse.json({ success: false, error: "examId가 필요합니다." }, { status: 400 });
+    }
+
+    // textbookanalytics 단독 권한자는 학습지(worksheet)만 삭제 가능하도록 보호
+    if (!auth.isSuperAdmin) {
+      const targetPaper = await getExamPaperByIdDb(examId);
+      if (targetPaper && targetPaper.paper_category !== "worksheet") {
+        const examAuth = await requireMenuPermission("exammgr", "write");
+        if (!examAuth.ok) return examAuth.response;
+      }
     }
 
     // 1. 기존 시험지 목록에서 삭제

@@ -252,37 +252,55 @@ export async function ensureStudentLedgerBackfilledDb(studentId: string): Promis
 }
 
 /**
- * 교사용 학생별 원장 조회 (sinceIso 이후 변경분 없으면 upToDate: true 반환 -> Egress 극소화)
+ * 교사용 학생별 원장 조회:
+ * - sinceIso 이후 변경분 없으면 upToDate: true 반환 (Egress ~300B)
+ * - sinceIso 이후 변경분이 있으면 updated_at > sinceIso 인 바뀐 행만 delta: true로 반환
+ * - includeRecentEvents: false(기본)면 바둑판 렌더용 카운트만 반환해 Egress 7배 절감
  */
 export async function getStudentLedgerForTeacherDb(
   studentId: string,
-  sinceIso?: string | null
+  sinceIso?: string | null,
+  options?: { includeRecentEvents?: boolean }
 ): Promise<{
   upToDate: boolean;
+  delta: boolean;
   lastEventAt: string;
-  records: Record<string, StudentQuestionRecord> | null;
+  records: Record<string, StudentQuestionRecord & { recent_events_loaded?: boolean }> | null;
 }> {
   const lastEventAt = await ensureStudentLedgerBackfilledDb(studentId);
+  const includeRecent = options?.includeRecentEvents === true;
 
   if (sinceIso && lastEventAt && new Date(lastEventAt).getTime() <= new Date(sinceIso).getTime()) {
     return {
       upToDate: true,
+      delta: false,
       lastEventAt,
       records: null,
     };
   }
 
   const sb = getServerSupabase();
-  const { data, error } = await sb
+  const selectCols = includeRecent
+    ? 'canonical_key, correct_count, wrong_count, last_is_correct, last_solved_at, recent_events'
+    : 'canonical_key, correct_count, wrong_count, last_is_correct, last_solved_at';
+
+  let query = sb
     .from('student_question_ledger')
-    .select('canonical_key, correct_count, wrong_count, last_is_correct, last_solved_at, recent_events')
+    .select(selectCols)
     .eq('student_id', studentId);
+
+  const isDelta = Boolean(sinceIso);
+  if (sinceIso) {
+    query = query.gt('updated_at', sinceIso);
+  }
+
+  const { data, error } = await query;
 
   if (error) {
     throw new Error(`학생 원장 조회 실패: ${error.message}`);
   }
 
-  const records: Record<string, StudentQuestionRecord> = {};
+  const records: Record<string, StudentQuestionRecord & { recent_events_loaded?: boolean }> = {};
   (data || []).forEach((row: any) => {
     records[row.canonical_key] = {
       student_id: studentId,
@@ -291,13 +309,48 @@ export async function getStudentLedgerForTeacherDb(
       wrong_count: Number(row.wrong_count) || 0,
       last_is_correct: row.last_is_correct ?? null,
       last_solved_at: row.last_solved_at ?? null,
-      recent_events: Array.isArray(row.recent_events) ? row.recent_events : [],
+      recent_events: includeRecent && Array.isArray(row.recent_events) ? row.recent_events : [],
+      recent_events_loaded: includeRecent,
     };
   });
 
   return {
     upToDate: false,
+    delta: isDelta,
     lastEventAt,
     records,
+  };
+}
+
+/**
+ * 교사용 단일 문항 상세 이력(recent_events) 지연 조회 (~1KB)
+ */
+export async function getSingleStudentQuestionDetailDb(
+  studentId: string,
+  canonicalKey: string
+): Promise<(StudentQuestionRecord & { recent_events_loaded: boolean }) | null> {
+  if (!studentId || !canonicalKey) return null;
+  const sb = getServerSupabase();
+  const { data, error } = await sb
+    .from('student_question_ledger')
+    .select('canonical_key, correct_count, wrong_count, last_is_correct, last_solved_at, recent_events')
+    .eq('student_id', studentId)
+    .eq('canonical_key', canonicalKey)
+    .maybeSingle();
+
+  if (error) {
+    throw new Error(`문항 상세 이력 조회 실패: ${error.message}`);
+  }
+  if (!data) return null;
+
+  return {
+    student_id: studentId,
+    canonical_key: data.canonical_key,
+    correct_count: Number(data.correct_count) || 0,
+    wrong_count: Number(data.wrong_count) || 0,
+    last_is_correct: data.last_is_correct ?? null,
+    last_solved_at: data.last_solved_at ?? null,
+    recent_events: Array.isArray(data.recent_events) ? data.recent_events : [],
+    recent_events_loaded: true,
   };
 }

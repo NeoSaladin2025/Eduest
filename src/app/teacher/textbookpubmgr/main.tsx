@@ -1478,9 +1478,9 @@ export default function TextbookPublishManagerMain({
                             onOpenStudentAnalytics(stu.id, activeAssignBook?.id);
                           }}
                           className="text-[10px] font-black text-indigo-600 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-1.5 py-0.5 rounded cursor-pointer"
-                          title="학생별 교재 분석 바로가기"
+                          title="학생별 교재 및 학습지 바로가기"
                         >
-                          📊 분석
+                          📊 교재·학습지
                         </button>
                       )}
                       {isChecked && (
