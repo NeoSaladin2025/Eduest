@@ -21,6 +21,7 @@ import {
   RefreshCw,
   Search,
   Send,
+  SlidersHorizontal,
   Tag,
   X,
 } from 'lucide-react';
@@ -46,7 +47,9 @@ import {
 } from '@/lib/teacherAnalyticsCache';
 import { ExamPaper, ExamQuestion } from '@/app/api/test2/exam/route';
 import { ExamFilterChip } from '@/app/api/test2/filter-chips/route';
-import { TreasureConfig } from '@/app/teacher/exammgr/treasureTypes';
+import { parseExamRoundAndBaseTitle, TreasureConfig } from '@/app/teacher/exammgr/treasureTypes';
+import TreasureConfigPanel from '@/app/teacher/exammgr/TreasureConfigPanel';
+import { useTreasureConfigState } from '@/app/teacher/exammgr/useTreasureConfigState';
 import ExamPrintModal from '@/app/teacher/exammgr/ExamPrintModal';
 import FilterChipBadge from '@/app/teacher/exammgr/FilterChipBadge';
 import WorksheetManagementTab from './WorksheetManagementTab';
@@ -241,16 +244,32 @@ export default function TextbookAnalyticsMain({
   const contentMemCacheRef = useRef<Map<string, string>>(new Map());
   const [loadingQuestionDetail, setLoadingQuestionDetail] = useState<boolean>(false);
 
-  // ── 6. 맞춤 학습지 장바구니 & 보물회수 / 필터칩 / 출력 상태 ──
+  // ── 6. 맞춤 학습지 장바구니 & 보물회수 / 할부 / 필터칩 / 출력 상태 ──
   const [worksheetCart, setWorksheetCart] = useState<PublishedTextbookItem[]>([]);
   const [worksheetTitle, setWorksheetTitle] = useState<string>('');
   const [worksheetChipIds, setWorksheetChipIds] = useState<string[]>([]);
-  const [treasureEnabled, setTreasureEnabled] = useState<boolean>(false);
-  const [treasureRounds, setTreasureRounds] = useState<number>(3);
-  const [treasureBaseMin, setTreasureBaseMin] = useState<number>(20);
-  const [treasurePercentRed, setTreasurePercentRed] = useState<number>(10);
-  const [treasureShuffle, setTreasureShuffle] = useState<boolean>(true);
-  const [installmentEnabled, setInstallmentEnabled] = useState<boolean>(false);
+  const treasureState = useTreasureConfigState({ defaultEnabled: false, defaultRounds: 3 });
+  const {
+    treasureEnabled,
+    setTreasureEnabled,
+    treasureRounds,
+    treasureTemplates,
+    selectedTemplateId,
+    applyTreasureTemplate,
+    installmentEnabled,
+    setInstallmentEnabled,
+  } = treasureState;
+  const [worksheetDurationMode, setWorksheetDurationMode] = useState<'custom' | 'unlimited'>('custom');
+  const [worksheetBaseMin, setWorksheetBaseMin] = useState<number>(20);
+  const [showTreasureConfigModal, setShowTreasureConfigModal] = useState<boolean>(false);
+
+  const effectiveWorksheetDurationMin =
+    treasureEnabled && worksheetDurationMode === 'custom' ? Math.max(1, worksheetBaseMin) : 0;
+
+  const worksheetInstallmentPreview = useMemo(
+    () => treasureState.computeInstallmentPreview(worksheetCart.length, effectiveWorksheetDurationMin),
+    [treasureState, worksheetCart.length, effectiveWorksheetDurationMin]
+  );
 
   const [buildingWorksheet, setBuildingWorksheet] = useState<boolean>(false);
   const [printModalExam, setPrintModalExam] = useState<ExamPaper | null>(null);
@@ -855,43 +874,11 @@ export default function TextbookAnalyticsMain({
   }
 
   function buildTreasureConfigForWorksheet(questions: ExamQuestion[]): TreasureConfig | undefined {
-    if (!treasureEnabled) return undefined;
-    const chunkSize = 5;
-    const sets = [];
-    if (installmentEnabled) {
-      for (let i = 0; i < questions.length; i += chunkSize) {
-        const chunk = questions.slice(i, i + chunkSize);
-        sets.push({
-          set_index: sets.length,
-          question_ids: chunk.map((q) => q.id),
-          rounds: treasureRounds,
-        });
-      }
-    }
-
-    return {
-      enabled: true,
-      total_rounds: treasureRounds,
-      enable_shuffle: treasureShuffle,
-      time_attack_mode: 'percent',
-      base_duration_min: treasureBaseMin,
-      percent_reduction: treasurePercentRed,
-      ...(installmentEnabled && sets.length > 0
-        ? {
-            installment: {
-              enabled: true,
-              chunk_size: chunkSize,
-              default_rounds_per_set: treasureRounds,
-              recall_mode: 'per_set',
-              recall_pool_count: 1,
-              recall_twin_mode: 'same',
-              unlock_mode: 'sequential',
-              show_recall_badge: true,
-              sets,
-            },
-          }
-        : {}),
-    };
+    return treasureState.buildTreasureConfigPayload(
+      questions.map((q) => q.id),
+      effectiveWorksheetDurationMin,
+      { allowTwinRecall: false }
+    );
   }
 
   const handlePrintWorksheet = async () => {
@@ -910,7 +897,7 @@ export default function TextbookAnalyticsMain({
         id: `ws_print_${Date.now()}`,
         title,
         grade: currentStudent?.grade || '공통',
-        duration_min: treasureEnabled ? treasureBaseMin : 0,
+        duration_min: effectiveWorksheetDurationMin,
         questions,
         assigned_student_ids: selectedStudentId ? [selectedStudentId] : [],
         is_treasure_hunt: treasureEnabled,
@@ -938,7 +925,17 @@ export default function TextbookAnalyticsMain({
     }
     const rawTitle =
       worksheetTitle.trim() || `[${currentStudent?.name || '학생'}] 맞춤 보충 학습지`;
-    const finalTitle = rawTitle.startsWith('[학습지]') ? rawTitle : `[학습지] ${rawTitle}`;
+    const strippedForBase = rawTitle.replace(/^\[학습지\]\s*/g, '').trim();
+    const cleanBase = parseExamRoundAndBaseTitle(strippedForBase).cleanBaseTitle.trim();
+    const finalTitle = treasureEnabled
+      ? rawTitle.includes('보물')
+        ? rawTitle.startsWith('[학습지]')
+          ? rawTitle
+          : `[학습지] ${rawTitle}`
+        : `[학습지] [보물회수 1회차] ${cleanBase || '맞춤 보충 학습지'}`
+      : rawTitle.startsWith('[학습지]')
+      ? rawTitle
+      : `[학습지] ${rawTitle}`;
 
     setBuildingWorksheet(true);
     try {
@@ -951,12 +948,15 @@ export default function TextbookAnalyticsMain({
         body: JSON.stringify({
           title: finalTitle,
           grade: currentStudent?.grade || '공통',
-          duration_min: treasureEnabled ? treasureBaseMin : 0,
+          duration_min: effectiveWorksheetDurationMin,
           questions,
           assigned_student_ids: [selectedStudentId],
           target_student_id: selectedStudentId,
           target_student_name: currentStudent?.name || undefined,
           is_treasure_hunt: treasureEnabled,
+          is_wrong_review: treasureEnabled,
+          wrong_round: treasureEnabled ? 1 : undefined,
+          base_exam_title: cleanBase || undefined,
           paper_category: 'worksheet',
           treasure_config: tCfg,
           filter_chip_ids: worksheetChipIds,
@@ -965,10 +965,15 @@ export default function TextbookAnalyticsMain({
       const data = await res.json();
       if (data?.success) {
         setWorksheetCart([]);
+        treasureState.resetInstallmentPerExamOverrides(0, 20);
         await syncStudentFromServer(selectedStudentId, lastEventAt, { keepSelectedBook: true });
+        const totalRoundsDisplay = tCfg?.total_rounds || treasureRounds;
+        const installmentDesc = tCfg?.installment?.enabled
+          ? `🧩 할부 ${tCfg.installment.sets.length}세트 · 총 ${totalRoundsDisplay}바퀴`
+          : `${totalRoundsDisplay}회차`;
         alert(
           `✅ ${currentStudent?.name} 학생의 [학습지] 메뉴에 ${
-            treasureEnabled ? `💎 보물회수(${treasureRounds}회차) ` : ''
+            treasureEnabled ? `💎 보물회수(${installmentDesc}) ` : ''
           }학습지가 배정되었습니다!\n([📄 학습지 관리] 탭에서도 즉시 확인할 수 있습니다.)`
         );
       } else {
@@ -1880,81 +1885,85 @@ export default function TextbookAnalyticsMain({
                         </div>
                       )}
 
-                      {/* 💎 학습지 보물회수 설정 */}
-                      <div className="rounded-2xl border border-purple-200 bg-purple-50/40 p-3 space-y-2.5">
+                      {/* 💎 학습지 보물회수 · 할부·기억소환 요약 및 상세 설정 */}
+                      <div className="rounded-2xl border border-amber-300 bg-gradient-to-br from-amber-50/80 via-yellow-50/40 to-amber-100/40 p-3 space-y-2.5">
                         <label className="flex items-center justify-between cursor-pointer select-none">
-                          <span className="text-xs font-black text-purple-900 flex items-center gap-1.5">
-                            <Gem size={14} className="text-purple-600" />
-                            <span>💎 학습지 보물회수 적용</span>
+                          <span className="text-xs font-black text-amber-950 flex items-center gap-1.5">
+                            <Gem size={14} className="text-amber-600" />
+                            <span>💎 학습지 보물회수 · 할부 적용</span>
                           </span>
                           <input
                             type="checkbox"
                             checked={treasureEnabled}
                             onChange={(e) => setTreasureEnabled(e.target.checked)}
-                            className="w-4 h-4 accent-purple-600 cursor-pointer"
+                            className="w-4 h-4 accent-amber-600 cursor-pointer"
                           />
                         </label>
 
                         {treasureEnabled && (
-                          <div className="grid grid-cols-3 gap-2 pt-1 border-t border-purple-200/60 text-[11px]">
-                            <div>
-                              <span className="font-bold text-slate-600 block mb-0.5">회차수</span>
-                              <input
-                                type="number"
-                                min={2}
-                                max={10}
-                                value={treasureRounds}
-                                onChange={(e) =>
-                                  setTreasureRounds(Math.max(2, Number(e.target.value) || 3))
-                                }
-                                className="w-full px-2 py-1 bg-white border border-purple-200 rounded-lg font-black text-center"
-                              />
-                            </div>
-                            <div>
-                              <span className="font-bold text-slate-600 block mb-0.5">1회(분)</span>
-                              <input
-                                type="number"
-                                min={0}
-                                value={treasureBaseMin}
-                                onChange={(e) =>
-                                  setTreasureBaseMin(Math.max(0, Number(e.target.value) || 0))
-                                }
-                                className="w-full px-2 py-1 bg-white border border-purple-200 rounded-lg font-black text-center"
-                              />
-                            </div>
-                            <div>
-                              <span className="font-bold text-slate-600 block mb-0.5">감소(%)</span>
-                              <input
-                                type="number"
-                                min={0}
-                                max={50}
-                                value={treasurePercentRed}
-                                onChange={(e) =>
-                                  setTreasurePercentRed(Math.max(0, Number(e.target.value) || 0))
-                                }
-                                className="w-full px-2 py-1 bg-white border border-purple-200 rounded-lg font-black text-center"
-                              />
+                          <div className="space-y-2 pt-2 border-t border-amber-200/70 text-[11px]">
+                            <select
+                              value={selectedTemplateId}
+                              onChange={(e) => {
+                                const found = treasureTemplates.find(
+                                  (t) => t.id === e.target.value
+                                );
+                                if (found) applyTreasureTemplate(found);
+                              }}
+                              className="w-full px-2.5 py-1.5 rounded-xl border border-amber-200 bg-white text-[11px] font-bold text-slate-800 focus:outline-none focus:border-amber-500"
+                            >
+                              {treasureTemplates.map((tpl) => (
+                                <option key={tpl.id} value={tpl.id}>
+                                  {tpl.name}
+                                </option>
+                              ))}
+                            </select>
+
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setInstallmentEnabled(false)}
+                                className={`px-2 py-1.5 rounded-xl border text-[11px] font-black cursor-pointer ${
+                                  !installmentEnabled
+                                    ? 'bg-white border-amber-500 text-amber-950 shadow-2xs'
+                                    : 'bg-white/60 border-amber-200 text-slate-600'
+                                }`}
+                              >
+                                📦 일괄 ({treasureRounds}회차)
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setInstallmentEnabled(true)}
+                                className={`px-2 py-1.5 rounded-xl border text-[11px] font-black cursor-pointer ${
+                                  installmentEnabled
+                                    ? 'bg-white border-amber-500 text-amber-950 shadow-2xs'
+                                    : 'bg-white/60 border-amber-200 text-slate-600'
+                                }`}
+                              >
+                                🧩 할부·기억소환 ({treasureState.installmentChunkSize}문항)
+                              </button>
                             </div>
 
-                            <div className="col-span-3 flex items-center justify-between gap-2 pt-1">
-                              <label className="flex items-center gap-1.5 font-bold text-slate-700 cursor-pointer">
-                                <input
-                                  type="checkbox"
-                                  checked={treasureShuffle}
-                                  onChange={(e) => setTreasureShuffle(e.target.checked)}
-                                  className="accent-purple-600"
-                                />
-                                <span>매 회차 문항 셔플</span>
-                              </label>
-                              <label className="flex items-center gap-1.5 font-bold text-slate-700 cursor-pointer">
-                                <input
-                                  type="checkbox"
-                                  checked={installmentEnabled}
-                                  onChange={(e) => setInstallmentEnabled(e.target.checked)}
-                                  className="accent-purple-600"
-                                />
-                                <span>5문항 할부·기억소환</span>
-                              </label>
+                            <div className="flex items-center justify-between gap-2 bg-white/90 rounded-xl border border-amber-200 px-2.5 py-1.5">
+                              <span className="font-bold text-slate-700 truncate">
+                                {installmentEnabled
+                                  ? worksheetCart.length > 0
+                                    ? `🧩 ${worksheetInstallmentPreview.sets.length}세트 · 총 ${worksheetInstallmentPreview.totalCourseRounds}바퀴`
+                                    : `🧩 세트당 ${treasureState.installmentDefaultRounds}바퀴 · 기억소환 ON`
+                                  : `🔁 ${treasureRounds}회차 · ${
+                                      worksheetDurationMode === 'unlimited'
+                                        ? '자율'
+                                        : `${worksheetBaseMin}분 시작`
+                                    }`}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setShowTreasureConfigModal(true)}
+                                className="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-white font-black text-[10.5px] flex items-center gap-1 shrink-0 cursor-pointer"
+                              >
+                                <SlidersHorizontal size={11} />
+                                <span>상세 설정</span>
+                              </button>
                             </div>
                           </div>
                         )}
@@ -1988,7 +1997,9 @@ export default function TextbookAnalyticsMain({
                             <Send size={14} />
                             <span>
                               {treasureEnabled
-                                ? `학생 '학습지'로 보물회수(${treasureRounds}회) 온라인 배정`
+                                ? installmentEnabled && worksheetCart.length > 0
+                                  ? `학생 '학습지'로 할부 보물회수(${worksheetInstallmentPreview.sets.length}세트·${worksheetInstallmentPreview.totalCourseRounds}바퀴) 배정`
+                                  : `학생 '학습지'로 보물회수(${treasureRounds}회) 온라인 배정`
                                 : "학생 '학습지' 메뉴로 온라인 배정"}
                             </span>
                           </button>
@@ -2044,6 +2055,59 @@ export default function TextbookAnalyticsMain({
                   />
                 )
               ) : null}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── 학습지 보물회수 · 할부 상세 설정 모달 ── */}
+      {showTreasureConfigModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl w-full max-w-4xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="px-6 py-4 bg-slate-900 text-white flex items-center justify-between shrink-0">
+              <div className="flex items-center gap-2.5">
+                <Gem size={18} className="text-amber-400" />
+                <div>
+                  <h3 className="font-black text-sm">학습지 보물회수 · 할부·기억소환 상세 설정</h3>
+                  <p className="text-[11px] text-slate-300">
+                    현재 장바구니 {worksheetCart.length}문항 기준 (테스트 보물회수와 동일 엔진)
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowTreasureConfigModal(false)}
+                className="p-1.5 rounded-xl bg-white/10 hover:bg-rose-500 text-white cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="p-5 overflow-y-auto flex-1">
+              <TreasureConfigPanel
+                state={treasureState}
+                questionCount={worksheetCart.length}
+                baseDurationMin={effectiveWorksheetDurationMin}
+                onChangeBaseDurationMin={(nextMin) => {
+                  setWorksheetDurationMode('custom');
+                  setWorksheetBaseMin(nextMin);
+                }}
+                renderDurationControl
+                onToggleUnlimited={(unlimited) =>
+                  setWorksheetDurationMode(unlimited ? 'unlimited' : 'custom')
+                }
+                showTwinOptions={false}
+                headerTitle="학습지 보물회수 반복 & 타임어택 시스템"
+                headerSubtitle="교재 취약 문항을 세트 분할 + 기억소환 + 타임어택으로 완벽 정복합니다"
+              />
+            </div>
+            <div className="px-6 py-3.5 border-t border-slate-100 bg-slate-50 flex justify-end shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowTreasureConfigModal(false)}
+                className="px-5 py-2 rounded-xl bg-slate-900 hover:bg-indigo-600 text-white text-xs font-black cursor-pointer"
+              >
+                설정 완료
+              </button>
             </div>
           </div>
         </div>

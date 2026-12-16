@@ -3,7 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { ExamPaper } from "../exam/route";
 import { areMathAnswersEquivalent } from "@/lib/mathFormulaUtils";
 import { canStudentAccessExam } from "@/lib/personalExamLock";
-import { requireMenuPermission } from "@/lib/teacherPermissionServer";
+import { requireAnyMenuPermission, requireMenuPermission } from "@/lib/teacherPermissionServer";
 import {
   getAllResetArchiveSummariesDb,
   getAllSubmissionSummariesDb,
@@ -754,7 +754,10 @@ export async function POST(req: NextRequest) {
 // PATCH: 선생님의 문항별 채점 결과 수동 수정 (맞음/틀림 토글 및 점수 실시간 재계산, 할부/다회차 round_history 완벽 지원)
 export async function PATCH(req: NextRequest) {
   try {
-    const auth = await requireMenuPermission("exammgr", "write");
+    const auth = await requireAnyMenuPermission([
+      { menuId: "exammgr", required: "write" },
+      { menuId: "textbookanalytics", required: "write" },
+    ]);
     if (!auth.ok) return auth.response;
 
     const body = await req.json();
@@ -765,6 +768,14 @@ export async function PATCH(req: NextRequest) {
         { success: false, error: "studentId, examId, questionId, isCorrect(boolean)가 필요합니다." },
         { status: 400 }
       );
+    }
+
+    if (!auth.isSuperAdmin) {
+      const targetPaper = await getExamPaperByIdDb(examId);
+      if (targetPaper && targetPaper.paper_category !== "worksheet") {
+        const examAuth = await requireMenuPermission("exammgr", "write");
+        if (!examAuth.ok) return examAuth.response;
+      }
     }
 
     const submission = await getSubmissionByStudentAndExamDb(studentId, examId);

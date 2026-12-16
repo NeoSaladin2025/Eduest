@@ -2,6 +2,7 @@
 
 import React, { useMemo, useState } from 'react';
 import {
+  BookOpen,
   Calendar,
   CheckCircle2,
   ChevronDown,
@@ -12,6 +13,7 @@ import {
   Gem,
   Loader2,
   Printer,
+  RotateCcw,
   Search,
   Send,
   Sparkles,
@@ -23,9 +25,14 @@ import { ExamPaper, ExamQuestion } from '@/app/api/test2/exam/route';
 import { ExamFilterChip } from '@/app/api/test2/filter-chips/route';
 import { StudentSubmission } from '@/app/api/test2/student-exams/route';
 import FilterChipBadge from '@/app/teacher/exammgr/FilterChipBadge';
+import TreasureConfigPanel from '@/app/teacher/exammgr/TreasureConfigPanel';
+import { useTreasureConfigState } from '@/app/teacher/exammgr/useTreasureConfigState';
+import TreasureDetailModal from '@/app/teacher/exammgr/TreasureDetailModal';
+import ExamResetModal, { ExamResetTarget } from '@/app/teacher/exammgr/ExamResetModal';
 import {
+  computeInstallmentProgress,
   getEffectiveWrongQuestionsForExam,
-  TreasureConfig,
+  parseExamRoundAndBaseTitle,
 } from '@/app/teacher/exammgr/treasureTypes';
 import {
   SimpleStudentOption,
@@ -57,11 +64,9 @@ function getNextTreasureTitle(wsTitle: string, currentRound?: number | null): {
   nextRound: number;
   baseTitle: string;
 } {
-  const cleaned = wsTitle
-    .replace(/^\[학습지\]\s*/g, '')
-    .replace(/^\[보물회수\s*\d*회차[^\]]*\]\s*/g, '')
-    .replace(/^\[보물회수\]\s*/g, '')
-    .trim();
+  const cleaned = parseExamRoundAndBaseTitle(
+    wsTitle.replace(/^\[학습지\]\s*/g, '').trim()
+  ).cleanBaseTitle.trim();
   const roundMatch = wsTitle.match(/보물회수\s*(\d+)\s*회차/);
   const parsedRound = currentRound || (roundMatch ? Number(roundMatch[1]) : 0);
   const nextRound = parsedRound > 0 ? parsedRound + 1 : 1;
@@ -98,31 +103,35 @@ export default function WorksheetManagementTab({
   const [detailLoadingId, setDetailLoadingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
-  // 정오답 상세 보기 모달
-  const [resultModal, setResultModal] = useState<{
-    exam: ExamPaper;
-    submission: StudentSubmission | null;
+  // 💎 보물회수 회차별 상세 분석 모달 (테스트와 동일 엔진)
+  const [detailModal, setDetailModal] = useState<{
+    initialExam: ExamPaper;
+    initialSubmission: StudentSubmission | null;
+    allExams: ExamPaper[];
+    allSubmissions: StudentSubmission[];
+    resetArchives: any[];
   } | null>(null);
+  const [solutionModalDriveId, setSolutionModalDriveId] = useState<string | null>(null);
+  const [previewQuestion, setPreviewQuestion] = useState<ExamQuestion | null>(null);
+  const [resetTargets, setResetTargets] = useState<ExamResetTarget[]>([]);
 
   // 필터칩 편집 모달
   const [chipEditTarget, setChipEditTarget] = useState<TeacherWorksheetSummary | null>(null);
   const [chipDraftIds, setChipDraftIds] = useState<string[]>([]);
   const [savingChips, setSavingChips] = useState<boolean>(false);
 
-  // 💎 오답 -> 보물회수 즉시 생성 모달
+  // 💎 오답 -> 보물회수 즉시 생성 모달 (공용 할부·기억소환 상태 훅 사용)
   const [treasureModal, setTreasureModal] = useState<{
-    sourceSummary: TeacherWorksheetSummary;
+    sourceSummary?: TeacherWorksheetSummary;
     sourceExam: ExamPaper;
     wrongQuestions: ExamQuestion[];
   } | null>(null);
   const [thTitle, setThTitle] = useState<string>('');
-  const [thRounds, setThRounds] = useState<number>(3);
+  const [thDurationMode, setThDurationMode] = useState<'custom' | 'unlimited'>('custom');
   const [thBaseMin, setThBaseMin] = useState<number>(15);
-  const [thPercentRed, setThPercentRed] = useState<number>(10);
-  const [thShuffle, setThShuffle] = useState<boolean>(true);
-  const [thInstallment, setThInstallment] = useState<boolean>(false);
   const [thChipIds, setThChipIds] = useState<string[]>([]);
   const [creatingTreasure, setCreatingTreasure] = useState<boolean>(false);
+  const treasureState = useTreasureConfigState({ defaultEnabled: true, defaultRounds: 3 });
 
   const chipMap = useMemo(() => {
     const map = new Map<string, ExamFilterChip>();
@@ -217,8 +226,79 @@ export default function WorksheetManagementTab({
   }
 
   const handleOpenResult = async (w: TeacherWorksheetSummary) => {
+    if (!student?.id) return;
+    setDetailLoadingId(w.id);
+    try {
+      const [bundleRes, detailRes] = await Promise.all([
+        fetch(
+          `/api/test2/student-exams?mode=teacher_student_bundle&studentId=${encodeURIComponent(
+            student.id
+          )}`,
+          { cache: 'no-store' }
+        ).then((r) => r.json()),
+        fetch(
+          `/api/textbook/publish?${new URLSearchParams({
+            mode: 'teacher_worksheet_detail',
+            studentId: student.id,
+            examId: w.id,
+          }).toString()}`
+        ).then((r) => r.json()),
+      ]);
+
+      const initialExam = detailRes?.exam as ExamPaper | undefined;
+      if (!initialExam) {
+        alert(detailRes?.error || '학습지 상세 정보를 불러오지 못했습니다.');
+        return;
+      }
+      const initialSubmission = (detailRes?.submission || null) as StudentSubmission | null;
+
+      const rawExams: ExamPaper[] = Array.isArray(bundleRes?.exams) ? bundleRes.exams : [];
+      const worksheetExams = rawExams.filter(
+        (e) =>
+          e.id === initialExam.id ||
+          e.paper_category === 'worksheet' ||
+          e.title?.startsWith('[학습지]')
+      );
+      if (!worksheetExams.some((e) => e.id === initialExam.id)) {
+        worksheetExams.push(initialExam);
+      }
+      const allSubmissions: StudentSubmission[] = Array.isArray(bundleRes?.submissions)
+        ? bundleRes.submissions
+        : initialSubmission
+        ? [initialSubmission]
+        : [];
+      const resetArchives: any[] = Array.isArray(bundleRes?.resetArchives)
+        ? bundleRes.resetArchives
+        : [];
+
+      setDetailModal({
+        initialExam,
+        initialSubmission,
+        allExams: worksheetExams,
+        allSubmissions,
+        resetArchives,
+      });
+    } catch (e: any) {
+      alert(e?.message || '학습지 상세 조회 중 오류가 발생했습니다.');
+    } finally {
+      setDetailLoadingId(null);
+    }
+  };
+
+  const handleOpenReset = async (w: TeacherWorksheetSummary) => {
+    if (!student) return;
     const detail = await fetchWorksheetDetail(w.id);
-    if (detail) setResultModal(detail);
+    if (!detail || !detail.submission) {
+      alert('초기화할 제출 기록이 없습니다.');
+      return;
+    }
+    setResetTargets([
+      {
+        exam: detail.exam,
+        student: { id: student.id, name: student.name, grade: student.grade },
+        submission: detail.submission,
+      },
+    ]);
   };
 
   const handlePrint = async (w: TeacherWorksheetSummary) => {
@@ -226,89 +306,99 @@ export default function WorksheetManagementTab({
     if (detail?.exam) onOpenPrintModal(detail.exam);
   };
 
+  const openTreasureModalFromExam = (
+    sourceExam: ExamPaper,
+    wrongQuestions: ExamQuestion[],
+    sourceSummary?: TeacherWorksheetSummary,
+    linkedTreasureTemplateId?: string
+  ) => {
+    const { nextTitle } = getNextTreasureTitle(
+      sourceSummary?.title || sourceExam.title,
+      sourceSummary?.wrong_round ?? sourceExam.wrong_round
+    );
+    const recommendedMin = Math.max(10, Math.min(40, wrongQuestions.length * 3));
+    setThTitle(nextTitle);
+    setThDurationMode('custom');
+    setThBaseMin(recommendedMin);
+    setThChipIds(
+      Array.isArray(sourceSummary?.filter_chip_ids)
+        ? [...sourceSummary.filter_chip_ids]
+        : Array.isArray(sourceExam.filter_chip_ids)
+        ? [...sourceExam.filter_chip_ids]
+        : []
+    );
+    treasureState.setTreasureEnabled(true);
+    treasureState.resetInstallmentPerExamOverrides(wrongQuestions.length, recommendedMin);
+
+    if (linkedTreasureTemplateId) {
+      const linkedTpl = treasureState.treasureTemplates.find(
+        (t) => t.id === linkedTreasureTemplateId
+      );
+      if (linkedTpl) treasureState.applyTreasureTemplate(linkedTpl);
+    } else if (wrongQuestions.length >= 10 && !treasureState.installmentEnabled) {
+      treasureState.setInstallmentEnabled(true);
+    }
+
+    setTreasureModal({
+      sourceSummary,
+      sourceExam,
+      wrongQuestions,
+    });
+  };
+
   const handleOpenCreateTreasure = async (w: TeacherWorksheetSummary) => {
     const detail = await fetchWorksheetDetail(w.id);
     if (!detail) return;
     const extracted = getEffectiveWrongQuestionsForExam(detail.exam, detail.submission);
     if (extracted.wrongQuestions.length === 0) {
-      alert(`🎉 '${student?.name || '학생'}' 학생은 이 학습지에서 틀린 문항이 없습니다!`);
+      if (extracted.isInstallment && extracted.hasUnattemptedSets) {
+        alert(
+          `🧩 '${student?.name || '학생'}' 학생은 현재까지 응시한 ${extracted.totalAttemptedCount}문항을 모두 정답 처리했습니다!\n(아직 풀지 않은 남은 할부 세트가 있어 추가 오답이 없습니다.)`
+        );
+      } else {
+        alert(`🎉 '${student?.name || '학생'}' 학생은 이 학습지에서 틀린 문항이 없습니다!`);
+      }
       return;
     }
-    const { nextTitle } = getNextTreasureTitle(w.title, w.wrong_round);
-    setThTitle(nextTitle);
-    setThRounds(3);
-    setThBaseMin(Math.max(10, Math.min(40, extracted.wrongQuestions.length * 3)));
-    setThPercentRed(10);
-    setThShuffle(true);
-    setThInstallment(extracted.wrongQuestions.length >= 10);
-    setThChipIds(Array.isArray(w.filter_chip_ids) ? [...w.filter_chip_ids] : []);
-    setTreasureModal({
-      sourceSummary: w,
-      sourceExam: detail.exam,
-      wrongQuestions: extracted.wrongQuestions,
-    });
+    openTreasureModalFromExam(detail.exam, extracted.wrongQuestions, w);
   };
 
   const handleConfirmCreateTreasure = async (alsoPrint: boolean) => {
     if (!treasureModal || !student?.id) return;
     const { sourceSummary, sourceExam, wrongQuestions } = treasureModal;
     const { nextRound, baseTitle } = getNextTreasureTitle(
-      sourceSummary.title,
-      sourceSummary.wrong_round
+      sourceSummary?.title || sourceExam.title,
+      sourceSummary?.wrong_round ?? sourceExam.wrong_round
     );
+
+    const effectiveDurationMin =
+      thDurationMode === 'unlimited' ? 0 : Math.max(1, thBaseMin);
 
     setCreatingTreasure(true);
     try {
-      const sets = [];
-      if (thInstallment) {
-        const chunkSize = 5;
-        for (let i = 0; i < wrongQuestions.length; i += chunkSize) {
-          sets.push({
-            set_index: sets.length,
-            question_ids: wrongQuestions.slice(i, i + chunkSize).map((q) => q.id),
-            rounds: thRounds,
-          });
-        }
-      }
-
-      const treasureConfig: TreasureConfig = {
-        enabled: true,
-        total_rounds: thRounds,
-        enable_shuffle: thShuffle,
-        time_attack_mode: 'percent',
-        base_duration_min: thBaseMin,
-        percent_reduction: thPercentRed,
-        ...(thInstallment && sets.length > 0
-          ? {
-              installment: {
-                enabled: true,
-                chunk_size: 5,
-                default_rounds_per_set: thRounds,
-                recall_mode: 'per_set',
-                recall_pool_count: 1,
-                recall_twin_mode: 'same',
-                unlock_mode: 'sequential',
-                show_recall_badge: true,
-                sets,
-              },
-            }
-          : {}),
-      };
+      const treasureConfig = treasureState.buildTreasureConfigPayload(
+        wrongQuestions.map((q) => q.id),
+        effectiveDurationMin,
+        { allowTwinRecall: false }
+      );
+      const isTreasureOn = Boolean(treasureConfig?.enabled);
 
       const res = await fetch('/api/test2/exam', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          title: thTitle.trim() || `[학습지] [보물회수 ${nextRound}회차] ${baseTitle}`,
+          title:
+            thTitle.trim() ||
+            `[학습지] [${isTreasureOn ? `보물회수 ${nextRound}회차` : `오답 ${nextRound}회차`}] ${baseTitle}`,
           grade: student.grade || sourceExam.grade || '공통',
-          duration_min: thBaseMin,
+          duration_min: effectiveDurationMin,
           questions: wrongQuestions,
           assigned_student_ids: [student.id],
           target_student_id: student.id,
           target_student_name: student.name,
           parent_exam_id: sourceExam.id,
           is_wrong_review: true,
-          is_treasure_hunt: true,
+          is_treasure_hunt: isTreasureOn,
           paper_category: 'worksheet',
           treasure_config: treasureConfig,
           wrong_round: nextRound,
@@ -323,9 +413,17 @@ export default function WorksheetManagementTab({
       }
 
       setTreasureModal(null);
+      setDetailModal(null);
       await onRefreshStudent();
+      const totalRoundsDisplay =
+        treasureConfig?.total_rounds || treasureState.treasureRounds;
+      const roundSummaryLabel = treasureConfig?.installment?.enabled
+        ? `🧩 할부 ${treasureConfig.installment.sets.length}세트·총 ${totalRoundsDisplay}바퀴`
+        : `${totalRoundsDisplay}회차`;
       alert(
-        `💎 ${student.name} 학생에게 오답 ${wrongQuestions.length}문항 보물회수(${thRounds}회차) 학습지가 온라인 배정되었습니다!`
+        `💎 ${student.name} 학생에게 오답 ${wrongQuestions.length}문항 ${
+          isTreasureOn ? `보물회수(${roundSummaryLabel})` : '오답 복습'
+        } 학습지가 온라인 배정되었습니다!`
       );
       if (alsoPrint && data.exam) {
         onOpenPrintModal(data.exam as ExamPaper);
@@ -540,14 +638,29 @@ export default function WorksheetManagementTab({
                   {/* 좌측: 구분/상태/제목/필터칩/배정·제출 시점 */}
                   <div className="space-y-2 min-w-0 flex-1">
                     <div className="flex items-center gap-2 flex-wrap">
-                      {w.is_treasure_hunt ? (
-                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-black bg-gradient-to-r from-purple-600 to-indigo-600 text-white shadow-2xs">
-                          <Gem size={11} />
-                          <span>
-                            보물회수 {w.wrong_round ? `${w.wrong_round}회차` : `${w.treasure_config?.total_rounds || ''}회`}
+                      {w.is_treasure_hunt ? (() => {
+                        const instCfg = w.treasure_config?.installment;
+                        const isInst = Boolean(
+                          instCfg?.enabled && Array.isArray(instCfg.sets) && instCfg.sets.length > 0
+                        );
+                        const instProg = isInst
+                          ? computeInstallmentProgress(instCfg, roundHist)
+                          : null;
+                        return (
+                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-black bg-gradient-to-r from-purple-600 to-indigo-600 text-white shadow-2xs">
+                            <Gem size={11} />
+                            <span>
+                              {instProg
+                                ? `보물회수 · 🧩 할부 ${instProg.sets.length}세트 (${instProg.completedCourseRounds}/${instProg.totalCourseRounds}바퀴)`
+                                : `보물회수 ${
+                                    w.wrong_round
+                                      ? `${w.wrong_round}회차`
+                                      : `${w.treasure_config?.total_rounds || ''}회`
+                                  }`}
+                            </span>
                           </span>
-                        </span>
-                      ) : (
+                        );
+                      })() : (
                         <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-black bg-indigo-50 text-indigo-700 border border-indigo-200">
                           <FileText size={11} />
                           <span>일반 학습지</span>
@@ -658,9 +771,23 @@ export default function WorksheetManagementTab({
                           onClick={() => handleOpenResult(w)}
                           disabled={isBusyDetail}
                           className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-black flex items-center gap-1 cursor-pointer"
+                          title="할부 세트·바퀴별 정오답 상세 분석 및 수동 채점/선별"
                         >
                           <Eye size={13} />
-                          <span>정오답 보기</span>
+                          <span>상세 · 정오답</span>
+                        </button>
+                      )}
+
+                      {canEdit && w.is_submitted && (
+                        <button
+                          type="button"
+                          onClick={() => handleOpenReset(w)}
+                          disabled={isBusyDetail}
+                          className="px-3 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-xs font-black flex items-center gap-1 cursor-pointer"
+                          title="할부 세트·바퀴 선택 초기화 또는 전체 초기화"
+                        >
+                          <RotateCcw size={13} />
+                          <span>초기화</span>
                         </button>
                       )}
 
@@ -755,70 +882,156 @@ export default function WorksheetManagementTab({
         </div>
       )}
 
-      {/* ── 정오답 상세 보기 모달 ── */}
-      {resultModal && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl w-full max-w-3xl max-h-[85vh] flex flex-col shadow-2xl overflow-hidden">
-            <div className="px-6 py-4 bg-slate-900 text-white flex items-center justify-between">
-              <div>
-                <h3 className="font-black text-sm">{resultModal.exam.title} — 문항별 정오답</h3>
-                {resultModal.submission && (
-                  <p className="text-[11px] text-slate-300 mt-0.5">
-                    제출: {formatDateTime(resultModal.submission.submitted_at)} ·{' '}
-                    {resultModal.submission.score}점 ({resultModal.submission.correct_count}/
-                    {resultModal.submission.total_questions})
-                  </p>
-                )}
+      {/* ── 💎 할부·다회차 보물회수 상세 리포트 & 선별 모달 (테스트와 동일 엔진) ── */}
+      {detailModal && student && (
+        <TreasureDetailModal
+          student={{ id: student.id, name: student.name, grade: student.grade }}
+          initialExam={detailModal.initialExam}
+          initialSubmission={detailModal.initialSubmission}
+          allExams={detailModal.allExams}
+          allSubmissions={detailModal.allSubmissions}
+          resetArchives={detailModal.resetArchives}
+          onClose={() => setDetailModal(null)}
+          onCreateWrongExam={(_st, sub, ex, opts) => {
+            const targetEx = ex || detailModal.initialExam;
+            const selectedQs =
+              opts?.selectedQuestions && opts.selectedQuestions.length > 0
+                ? opts.selectedQuestions
+                : getEffectiveWrongQuestionsForExam(targetEx, sub).wrongQuestions;
+            if (selectedQs.length === 0) {
+              alert(`🎉 '${student.name}' 학생은 선택할 오답 문항이 없습니다!`);
+              return;
+            }
+            openTreasureModalFromExam(
+              targetEx,
+              selectedQs,
+              worksheets.find((ws) => ws.id === targetEx.id),
+              opts?.linkedTreasureTemplateId
+            );
+          }}
+          generationTemplates={treasureState.treasureTemplates}
+          isCreatingWrongExam={creatingTreasure}
+          onOverrideGrade={
+            canEdit
+              ? async (sId, eId, qId, nextIsCorrect, coords) => {
+                  const res = await fetch('/api/test2/student-exams', {
+                    method: 'PATCH',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      studentId: sId,
+                      examId: eId,
+                      questionId: qId,
+                      isCorrect: nextIsCorrect,
+                      ...(coords?.setIndex !== undefined ? { setIndex: coords.setIndex } : {}),
+                      ...(coords?.setRound !== undefined ? { setRound: coords.setRound } : {}),
+                      ...(coords?.round !== undefined ? { round: coords.round } : {}),
+                    }),
+                  });
+                  const data = await res.json();
+                  if (!data?.success || !data.submission) {
+                    alert(data?.error || '채점 수정에 실패했습니다.');
+                    return null;
+                  }
+                  setDetailModal((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          initialSubmission:
+                            prev.initialExam.id === eId ? data.submission : prev.initialSubmission,
+                          allSubmissions: prev.allSubmissions.some((s) => s.exam_id === eId)
+                            ? prev.allSubmissions.map((s) =>
+                                s.exam_id === eId ? data.submission : s
+                              )
+                            : [...prev.allSubmissions, data.submission],
+                        }
+                      : null
+                  );
+                  await onRefreshStudent();
+                  return data.submission;
+                }
+              : undefined
+          }
+          onOpenSolutionModal={(driveId) => setSolutionModalDriveId(driveId)}
+          onPreviewQuestion={(q) => setPreviewQuestion(q)}
+        />
+      )}
+
+      {/* ── 할부·다회차 학습지 선택 초기화 모달 ── */}
+      <ExamResetModal
+        isOpen={resetTargets.length > 0}
+        targets={resetTargets}
+        onClose={() => setResetTargets([])}
+        onSuccess={async () => {
+          setResetTargets([]);
+          await onRefreshStudent();
+        }}
+      />
+
+      {/* ── 문항 해설 미리보기 모달 ── */}
+      {solutionModalDriveId && (
+        <div className="fixed inset-0 z-[70] bg-black/80 backdrop-blur-md flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-4xl w-full h-[85vh] flex flex-col overflow-hidden shadow-2xl">
+            <div className="p-4 border-b border-slate-200 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <BookOpen size={18} className="text-indigo-600" />
+                <h3 className="text-base font-black text-slate-800">문제 정답 및 상세 해설</h3>
               </div>
               <button
                 type="button"
-                onClick={() => setResultModal(null)}
-                className="p-1.5 rounded-xl bg-white/10 hover:bg-rose-500 text-white cursor-pointer"
+                onClick={() => setSolutionModalDriveId(null)}
+                className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 flex items-center justify-center text-slate-500 font-bold cursor-pointer"
               >
-                <X size={16} />
+                ✕
               </button>
             </div>
-            <div className="p-5 overflow-y-auto space-y-2">
-              {resultModal.exam.questions.map((q, idx) => {
-                const ans = resultModal.submission?.answers?.[q.id];
-                const isOk = ans?.is_correct === true;
-                const isPending = ans?.grading_status === 'pending';
-                return (
-                  <div
-                    key={q.id}
-                    className={`flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-2xl border text-xs ${
-                      isPending
-                        ? 'bg-amber-50 border-amber-200'
-                        : isOk
-                        ? 'bg-emerald-50/70 border-emerald-200'
-                        : 'bg-rose-50/70 border-rose-200'
-                    }`}
-                  >
-                    <div className="font-black text-slate-800">
-                      {q.question_number ? `${q.question_number}번` : `${idx + 1}번`} ({q.name})
-                    </div>
-                    <div className="flex items-center gap-3 font-bold">
-                      <span className="text-slate-600">
-                        학생 답: <strong>{ans?.user_answer || '미입력'}</strong>
-                      </span>
-                      <span className="text-slate-500">
-                        정답: <strong>{q.answer || '-'}</strong>
-                      </span>
-                      <span
-                        className={`px-2 py-0.5 rounded-lg font-black ${
-                          isPending
-                            ? 'bg-amber-200 text-amber-900'
-                            : isOk
-                            ? 'bg-emerald-600 text-white'
-                            : 'bg-rose-600 text-white'
-                        }`}
-                      >
-                        {isPending ? '대기' : isOk ? '○' : '✕'}
-                      </span>
-                    </div>
-                  </div>
-                );
-              })}
+            <div className="flex-1 bg-white p-2">
+              <iframe
+                src={`/api/drive/library/file?fileId=${encodeURIComponent(
+                  solutionModalDriveId
+                )}&type=html&raw=true`}
+                className="w-full h-full border-0 rounded-2xl"
+                title="문제 해설"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── 문항 원본 미리보기 모달 ── */}
+      {previewQuestion && (
+        <div className="fixed inset-0 z-[70] bg-black/80 backdrop-blur-md flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-3xl w-full max-h-[85vh] flex flex-col overflow-hidden shadow-2xl">
+            <div className="p-4 border-b border-slate-200 flex items-center justify-between">
+              <h3 className="text-sm font-black text-slate-800">
+                {previewQuestion.question_number
+                  ? `${previewQuestion.question_number}번`
+                  : previewQuestion.name}{' '}
+                미리보기 (정답: {previewQuestion.answer || '-'})
+              </h3>
+              <button
+                type="button"
+                onClick={() => setPreviewQuestion(null)}
+                className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 flex items-center justify-center text-slate-500 font-bold cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="flex-1 overflow-auto p-4 bg-slate-50 flex items-center justify-center">
+              {previewQuestion.image_url ? (
+                <img
+                  src={previewQuestion.image_url}
+                  alt={previewQuestion.name}
+                  className="max-w-full max-h-[65vh] object-contain rounded-xl bg-white"
+                />
+              ) : previewQuestion.question_html ? (
+                <iframe
+                  srcDoc={previewQuestion.question_html}
+                  title={previewQuestion.name}
+                  className="w-full h-[60vh] border-0 rounded-xl bg-white"
+                />
+              ) : (
+                <p className="text-xs text-slate-500">미리보기 이미지가 없습니다.</p>
+              )}
             </div>
           </div>
         </div>
@@ -884,21 +1097,21 @@ export default function WorksheetManagementTab({
         </div>
       )}
 
-      {/* ── 💎 오답 -> 보물회수 즉시 생성 모달 ── */}
+      {/* ── 💎 오답 -> 보물회수 즉시 생성 모달 (공용 할부·기억소환 패널) ── */}
       {treasureModal && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl w-full max-w-lg p-6 shadow-2xl space-y-4">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-              <div className="flex items-center gap-2">
+        <div className="fixed inset-0 z-[65] bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl w-full max-w-4xl max-h-[92vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between border-b border-slate-100 px-6 py-4 shrink-0">
+              <div className="flex items-center gap-2.5">
                 <div className="w-9 h-9 rounded-xl bg-purple-100 text-purple-700 flex items-center justify-center">
                   <Gem size={18} />
                 </div>
                 <div>
                   <h3 className="font-black text-sm text-slate-800">
-                    학습지 오답 → 보물회수 즉시 생성
+                    학습지 오답 → 보물회수 · 할부 즉시 생성
                   </h3>
                   <p className="text-[11px] font-bold text-purple-700">
-                    {student.name} 학생 오답 {treasureModal.wrongQuestions.length}문항 자동 추출됨
+                    {student.name} 학생 오답 {treasureModal.wrongQuestions.length}문항 선택됨
                   </p>
                 </div>
               </div>
@@ -911,7 +1124,7 @@ export default function WorksheetManagementTab({
               </button>
             </div>
 
-            <div className="space-y-3 text-xs">
+            <div className="p-6 overflow-y-auto space-y-4 text-xs flex-1">
               <div>
                 <label className="font-black text-slate-600 block mb-1">새 보물회수 학습지 제목</label>
                 <input
@@ -922,61 +1135,25 @@ export default function WorksheetManagementTab({
                 />
               </div>
 
-              <div className="grid grid-cols-3 gap-2">
-                <div>
-                  <label className="font-bold text-slate-600 block mb-1">회차수</label>
-                  <input
-                    type="number"
-                    min={2}
-                    max={10}
-                    value={thRounds}
-                    onChange={(e) => setThRounds(Math.max(2, Number(e.target.value) || 3))}
-                    className="w-full px-2.5 py-2 bg-slate-50 border border-slate-200 rounded-xl font-black text-center"
-                  />
-                </div>
-                <div>
-                  <label className="font-bold text-slate-600 block mb-1">1회 시간(분)</label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={thBaseMin}
-                    onChange={(e) => setThBaseMin(Math.max(0, Number(e.target.value) || 0))}
-                    className="w-full px-2.5 py-2 bg-slate-50 border border-slate-200 rounded-xl font-black text-center"
-                  />
-                </div>
-                <div>
-                  <label className="font-bold text-slate-600 block mb-1">회차 감소(%)</label>
-                  <input
-                    type="number"
-                    min={0}
-                    max={50}
-                    value={thPercentRed}
-                    onChange={(e) => setThPercentRed(Math.max(0, Number(e.target.value) || 0))}
-                    className="w-full px-2.5 py-2 bg-slate-50 border border-slate-200 rounded-xl font-black text-center"
-                  />
-                </div>
-              </div>
-
-              <div className="flex items-center justify-between gap-2 bg-purple-50/70 border border-purple-200 rounded-2xl p-3">
-                <label className="flex items-center gap-1.5 font-bold text-slate-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={thShuffle}
-                    onChange={(e) => setThShuffle(e.target.checked)}
-                    className="accent-purple-600"
-                  />
-                  <span>매 회차 문항 셔플</span>
-                </label>
-                <label className="flex items-center gap-1.5 font-bold text-slate-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={thInstallment}
-                    onChange={(e) => setThInstallment(e.target.checked)}
-                    className="accent-purple-600"
-                  />
-                  <span>5문항 할부·기억소환</span>
-                </label>
-              </div>
+              <TreasureConfigPanel
+                state={treasureState}
+                questionCount={treasureModal.wrongQuestions.length}
+                baseDurationMin={thDurationMode === 'unlimited' ? 0 : Math.max(1, thBaseMin)}
+                onChangeBaseDurationMin={(nextMin) => {
+                  setThDurationMode('custom');
+                  setThBaseMin(nextMin);
+                }}
+                renderDurationControl
+                onToggleUnlimited={(unlimited) =>
+                  setThDurationMode(unlimited ? 'unlimited' : 'custom')
+                }
+                showTwinOptions={false}
+                isHighOrMany={
+                  treasureModal.wrongQuestions.length >= 8 || student.grade.includes('고')
+                }
+                headerTitle="학습지 보물회수 반복 & 타임어택 시스템"
+                headerSubtitle="틀린 문항을 세트 분할 + 기억소환 + 타임어택으로 완벽 회수합니다"
+              />
 
               {filterChips.length > 0 && (
                 <div>
@@ -1002,7 +1179,14 @@ export default function WorksheetManagementTab({
               )}
             </div>
 
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+            <div className="flex items-center justify-end gap-2 px-6 py-4 border-t border-slate-100 bg-slate-50/70 shrink-0">
+              <button
+                type="button"
+                onClick={() => setTreasureModal(null)}
+                className="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 text-xs font-black cursor-pointer"
+              >
+                취소
+              </button>
               <button
                 type="button"
                 onClick={() => handleConfirmCreateTreasure(false)}

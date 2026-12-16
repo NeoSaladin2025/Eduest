@@ -1,6 +1,6 @@
 import { createClient } from "@supabase/supabase-js";
 import { NextRequest, NextResponse } from "next/server";
-import { requireMenuPermission } from "@/lib/teacherPermissionServer";
+import { requireAnyMenuPermission, requireMenuPermission } from "@/lib/teacherPermissionServer";
 import {
   deleteSubmissionByIdDb,
   getExamPaperByIdDb,
@@ -84,7 +84,10 @@ function computeWrongQuestionNumbers(
 
 export async function POST(req: NextRequest) {
   try {
-    const auth = await requireMenuPermission("exammgr", "write");
+    const auth = await requireAnyMenuPermission([
+      { menuId: "exammgr", required: "write" },
+      { menuId: "textbookanalytics", required: "write" },
+    ]);
     if (!auth.ok) return auth.response;
 
     const body = await req.json();
@@ -112,6 +115,20 @@ export async function POST(req: NextRequest) {
     const nowIso = new Date().toISOString();
 
     const examCache = new Map<string, ExamPaper | null>();
+    if (!auth.isSuperAdmin) {
+      for (const target of rawTargets) {
+        if (!target?.examId) continue;
+        if (!examCache.has(target.examId)) {
+          examCache.set(target.examId, await getExamPaperByIdDb(target.examId));
+        }
+        const targetPaper = examCache.get(target.examId);
+        if (targetPaper && targetPaper.paper_category !== "worksheet") {
+          const examAuth = await requireMenuPermission("exammgr", "write");
+          if (!examAuth.ok) return examAuth.response;
+          break;
+        }
+      }
+    }
     const updatedExamMap = new Map<string, ExamPaper>();
     const updatedSubmissions: StudentSubmission[] = [];
     const deletedSubmissionKeys: Array<{ studentId: string; examId: string }> = [];
