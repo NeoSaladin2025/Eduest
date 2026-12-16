@@ -38,6 +38,62 @@ const PROMOTE_MAP: Record<string, string> = {
   '고2': '고3',
 };
 
+const GRADE_RANK: Record<string, number> = {
+  '중1': 1,
+  '중2': 2,
+  '중3': 3,
+  '고1': 4,
+  '고2': 5,
+  '고3': 6,
+};
+
+function getGradeRank(grade?: string | null): number | null {
+  const trimmed = (grade || '').trim();
+  const match = trimmed.match(/^(중1|중2|중3|고1|고2|고3)/);
+  if (!match) return null;
+  return GRADE_RANK[match[1]] ?? null;
+}
+
+async function buildFolderGradeMap(folderIds: string[]): Promise<Map<string, string>> {
+  const map = new Map<string, string>();
+  const uniqueIds = Array.from(new Set(folderIds.filter(Boolean)));
+  for (let i = 0; i < uniqueIds.length; i += 200) {
+    const chunk = uniqueIds.slice(i, i + 200);
+    const { data, error } = await supabase
+      .from('exam_library')
+      .select('drive_id, grade')
+      .in('drive_id', chunk);
+    if (!error && data) {
+      data.forEach((row: any) => {
+        if (row?.drive_id && row?.grade) {
+          map.set(row.drive_id, row.grade);
+        }
+      });
+    }
+  }
+  return map;
+}
+
+/**
+ * 이전/하위 학년 폴더 권한은 초기화하되, 목표 학년 이상(상위·선행) 폴더 권한은 그대로 보존합니다.
+ */
+function preserveUpperGradeFolders(
+  currentUnlocked: unknown,
+  targetGrade: string,
+  folderGradeMap: Map<string, string>
+): string[] {
+  if (!Array.isArray(currentUnlocked) || currentUnlocked.length === 0) return [];
+  const targetRank = getGradeRank(targetGrade);
+  if (targetRank === null) return [];
+
+  return currentUnlocked.filter((fid): fid is string => {
+    if (typeof fid !== 'string' || !fid) return false;
+    const fGrade = folderGradeMap.get(fid);
+    const fRank = getGradeRank(fGrade);
+    return fRank !== null && fRank >= targetRank;
+  });
+}
+
 function getPromotedGrade(currentGrade: string, high3Action: 'graduated' | 'keep' = 'keep'): string | null {
   const trimmed = (currentGrade || '').trim();
   const match = trimmed.match(/^(중1|중2|중3|고1|고2|고3)(.*)$/);
@@ -87,10 +143,10 @@ export async function POST(req: Request) {
 
       const trimmedTarget = targetGrade.trim();
 
-      // 대상 학생 정보 조회
+      // 대상 학생 정보 조회 (상위 학년 폴더 보존을 위해 unlocked_folders 포함)
       const { data: students, error: fetchErr } = await supabase
         .from('students')
-        .select('id, name, grade, drive_folder_id')
+        .select('id, name, grade, drive_folder_id, unlocked_folders')
         .in('id', studentIds);
 
       if (fetchErr) throw fetchErr;
@@ -98,21 +154,41 @@ export async function POST(req: Request) {
         return NextResponse.json({ error: '해당 학생들을 찾을 수 없습니다.' }, { status: 404 });
       }
 
-      // Supabase 업데이트 객체 구성
-      const updatePayload: any = {
-        grade: trimmedTarget,
-        updated_at: new Date().toISOString(),
-      };
+      const updatedUnlockedMap: Record<string, string[]> = {};
+
       if (resetUnlockedFolders) {
-        updatePayload.unlocked_folders = [];
+        const allFolderIds = students.flatMap((st: any) =>
+          Array.isArray(st.unlocked_folders) ? st.unlocked_folders : []
+        );
+        const folderGradeMap = await buildFolderGradeMap(allFolderIds);
+        const nowIso = new Date().toISOString();
+
+        await Promise.all(
+          students.map(async (st: any) => {
+            const preserved = preserveUpperGradeFolders(st.unlocked_folders, trimmedTarget, folderGradeMap);
+            updatedUnlockedMap[st.id] = preserved;
+            const { error: uErr } = await supabase
+              .from('students')
+              .update({
+                grade: trimmedTarget,
+                unlocked_folders: preserved,
+                updated_at: nowIso,
+              })
+              .eq('id', st.id);
+            if (uErr) throw uErr;
+          })
+        );
+      } else {
+        const { error: updateErr } = await supabase
+          .from('students')
+          .update({
+            grade: trimmedTarget,
+            updated_at: new Date().toISOString(),
+          })
+          .in('id', studentIds);
+
+        if (updateErr) throw updateErr;
       }
-
-      const { error: updateErr } = await supabase
-        .from('students')
-        .update(updatePayload)
-        .in('id', studentIds);
-
-      if (updateErr) throw updateErr;
 
       // 구글 드라이브 폴더명 동기화 (백그라운드 병렬 처리)
       if (renameDriveFolder && drive) {
@@ -135,7 +211,8 @@ export async function POST(req: Request) {
       return NextResponse.json({
         success: true,
         updatedCount: students.length,
-        message: `${students.length}명의 학년이 '${trimmedTarget}'(으)로 변경되었습니다.`,
+        updatedUnlockedMap,
+        message: `${students.length}명의 학년이 '${trimmedTarget}'(으)로 변경되었습니다.${resetUnlockedFolders ? ' (상위·선행 학년 폴더 권한은 유지됨)' : ''}`,
       });
     }
 
@@ -146,7 +223,7 @@ export async function POST(req: Request) {
       // 모든 학생 정보 조회
       const { data: allStudents, error: fetchAllErr } = await supabase
         .from('students')
-        .select('id, name, grade, drive_folder_id');
+        .select('id, name, grade, drive_folder_id, unlocked_folders');
 
       if (fetchAllErr) throw fetchAllErr;
       if (!allStudents || allStudents.length === 0) {
@@ -160,6 +237,7 @@ export async function POST(req: Request) {
         prevGrade: string;
         nextGrade: string;
         drive_folder_id?: string;
+        unlocked_folders?: string[];
       }> = [];
 
       for (const st of allStudents) {
@@ -171,6 +249,7 @@ export async function POST(req: Request) {
             prevGrade: st.grade,
             nextGrade,
             drive_folder_id: st.drive_folder_id,
+            unlocked_folders: st.unlocked_folders,
           });
         }
       }
@@ -183,6 +262,12 @@ export async function POST(req: Request) {
         });
       }
 
+      const folderGradeMap = resetUnlockedFolders
+        ? await buildFolderGradeMap(
+            promotionList.flatMap((it) => (Array.isArray(it.unlocked_folders) ? it.unlocked_folders : []))
+          )
+        : new Map<string, string>();
+
       // 각 학생별로 DB 업데이트 및 드라이브 폴더명 변경
       await Promise.all(
         promotionList.map(async (item) => {
@@ -191,7 +276,11 @@ export async function POST(req: Request) {
             updated_at: new Date().toISOString(),
           };
           if (resetUnlockedFolders) {
-            updateObj.unlocked_folders = [];
+            updateObj.unlocked_folders = preserveUpperGradeFolders(
+              item.unlocked_folders,
+              item.nextGrade,
+              folderGradeMap
+            );
           }
 
           const { error } = await supabase

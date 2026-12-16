@@ -41,6 +41,9 @@ export function useStudentData(studentId: string) {
   // 캐시 및 프리패치 큐
   const dataCache = useRef<{ [key: string]: string }>({});
   const prefetchQueue = useRef<Set<string>>(new Set());
+  const baseLibraryRowsRef = useRef<any[]>([]);
+  const baseLibraryLoadedRef = useRef<boolean>(false);
+  const crossGradeSignatureRef = useRef<string | null>(null);
 
   // --- 유틸리티 함수 ---
   const extractNumber = (name: string) => {
@@ -107,12 +110,61 @@ export function useStudentData(studentId: string) {
     return roots;
   };
 
+  const resolveAndApplyLibraryTree = async (baseRows: any[], unlockedFolders?: string[]) => {
+    const unlockedList = Array.isArray(unlockedFolders) ? unlockedFolders.filter(Boolean) : [];
+    const baseIds = new Set(baseRows.map((r) => r.drive_id));
+    const missingIds = unlockedList.filter((id) => !baseIds.has(id));
+    const sig = missingIds.slice().sort().join(',');
+
+    if (missingIds.length === 0) {
+      crossGradeSignatureRef.current = '';
+      setExamLibrary(buildTree(baseRows));
+      return;
+    }
+
+    // 이미 동일한 타 학년 목록을 반영한 상태면 스킵
+    if (crossGradeSignatureRef.current === sig) {
+      return;
+    }
+
+    try {
+      const res = await fetch('/api/drive/library', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'resolve_student_cross_grade',
+          studentId,
+        }),
+      });
+      const json = await res.json();
+      const crossRows: any[] = Array.isArray(json?.items) ? json.items : [];
+      const mergedMap = new Map<string, any>();
+      baseRows.forEach((r) => {
+        if (r?.drive_id) mergedMap.set(r.drive_id, r);
+      });
+      crossRows.forEach((r) => {
+        if (r?.drive_id && !mergedMap.has(r.drive_id)) {
+          mergedMap.set(r.drive_id, r);
+        }
+      });
+      crossGradeSignatureRef.current = sig;
+      setExamLibrary(buildTree(Array.from(mergedMap.values())));
+    } catch (e) {
+      console.error('Cross-grade library resolve failed:', e);
+      setExamLibrary(buildTree(baseRows));
+    }
+  };
+
   // --- 데이터 초기화 및 실시간 구독 ---
   useEffect(() => {
     if (!studentId) return;
+    baseLibraryRowsRef.current = [];
+    baseLibraryLoadedRef.current = false;
+    crossGradeSignatureRef.current = null;
 
     const initPage = async () => {
       let resolvedGrade: string = student?.grade || '';
+      let resolvedUnlockedFolders: string[] = Array.isArray(student?.unlocked_folders) ? student.unlocked_folders : [];
 
       // 🌟 [1단계: 0.05초 초고속 학생 프로필 로드]
       // 메인 화면 진입 및 4자리 PIN 입력창 표출에 필요한 학생 기본 정보만 최우선 조회
@@ -126,6 +178,9 @@ export function useStudentData(studentId: string) {
         if (studentData) {
           if (studentData.grade) {
             resolvedGrade = studentData.grade;
+          }
+          if (Array.isArray(studentData.unlocked_folders)) {
+            resolvedUnlockedFolders = studentData.unlocked_folders;
           }
           // 비밀번호 설정 여부는 전용 보안 API로 확인 (비밀번호 내용은 전송하지 않음)
           let hasPassword = false;
@@ -206,7 +261,9 @@ export function useStudentData(studentId: string) {
               if (cachedJson) {
                 const cachedRows = JSON.parse(cachedJson);
                 if (Array.isArray(cachedRows) && cachedRows.length > 0) {
-                  setExamLibrary(buildTree(cachedRows));
+                  baseLibraryRowsRef.current = cachedRows;
+                  baseLibraryLoadedRef.current = true;
+                  await resolveAndApplyLibraryTree(cachedRows, resolvedUnlockedFolders);
                   setLibraryLoading(false);
                   return;
                 }
@@ -243,12 +300,12 @@ export function useStudentData(studentId: string) {
         }
 
         const dbLibrary = Array.from(dbLibraryMap.values());
-        if (dbLibrary.length > 0) {
-          setExamLibrary(buildTree(dbLibrary));
-          if (treeCacheKey) {
-            setCachedContent(treeCacheKey, JSON.stringify(dbLibrary)).catch(() => {});
-          }
+        baseLibraryRowsRef.current = dbLibrary;
+        baseLibraryLoadedRef.current = true;
+        if (dbLibrary.length > 0 && treeCacheKey) {
+          setCachedContent(treeCacheKey, JSON.stringify(dbLibrary)).catch(() => {});
         }
+        await resolveAndApplyLibraryTree(dbLibrary, resolvedUnlockedFolders);
       } catch (err) {
         console.error("Library Load Error:", err);
       } finally {
@@ -286,6 +343,12 @@ export function useStudentData(studentId: string) {
       supabase.removeChannel(channel);
     };
   }, [studentId]);
+
+  // 📡 실시간 권한 변경(특히 타 학년 폴더 추가/회수) 감지 시 라이브러리 트리 자동 동기화
+  useEffect(() => {
+    if (!baseLibraryLoadedRef.current) return;
+    resolveAndApplyLibraryTree(baseLibraryRowsRef.current, student?.unlocked_folders);
+  }, [student?.unlocked_folders]);
 
   // --- 고속 파일 로더 (메모리 -> IndexedDB -> 고속 API) ---
   const fetchFileContent = async (fileId: string, type: 'html' | 'image' = 'html'): Promise<string | null> => {

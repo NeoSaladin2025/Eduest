@@ -1511,19 +1511,99 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
     scanStrategyForItems(mappedList);
   };
 
-  // 라이브러리 초기 진입 (student 객체 실시간 갱신 시 탐색 위치가 초기화되지 않도록 grade 단위 1회 초기화)
+  // 라이브러리 초기 진입 (student 객체 실시간 갱신 시 탐색 위치가 초기화되지 않도록 grade 단위 1회 초기화 + 타 학년 루트 지원)
   const initializedLibraryGradeRef = useRef<string | null>(null);
+  const hasUserNavigatedLibraryRef = useRef<boolean>(false);
+  const lastCrossGradeSignatureRef = useRef<string>('');
+
   const gradeRootFolder = useMemo(() => {
     if (!examLibrary.length || !student?.grade) return null;
-    return examLibrary.find(f => f.name.includes(student.grade)) || null;
+    return (
+      examLibrary.find(
+        f =>
+          f.grade === student.grade &&
+          (!f.parent_id || f.parent_id === '1W1s2wPQnwXQI-i3Cwc8g1RfsajEGW-UC' || f.name?.includes(student.grade))
+      ) ||
+      examLibrary.find(f => f.name?.includes(student.grade)) ||
+      null
+    );
   }, [examLibrary, student?.grade]);
 
-  const canGoBackFolder = gradeRootFolder ? currentPath.length > 1 : currentPath.length > 0;
+  const extraGradeRoots = useMemo(() => {
+    if (!examLibrary.length || !student?.grade) return [];
+    const GRADE_SORT_ORDER: Record<string, number> = {
+      '중1': 1, '중2': 2, '중3': 3, '고1': 4, '고2': 5, '고3': 6,
+    };
+    return examLibrary
+      .filter(f => {
+        if (f === gradeRootFolder) return false;
+        if (f.grade === student.grade) return false;
+        return isFolderAccessible(f, student?.unlocked_folders);
+      })
+      .sort((a, b) => {
+        const ra = GRADE_SORT_ORDER[a.grade || a.name] ?? 99;
+        const rb = GRADE_SORT_ORDER[b.grade || b.name] ?? 99;
+        if (ra !== rb) return ra - rb;
+        return (a.name || '').localeCompare(b.name || '', 'ko');
+      });
+  }, [examLibrary, student?.grade, gradeRootFolder, student?.unlocked_folders]);
+
+  const hasCrossGradeRoots = extraGradeRoots.length > 0;
+
+  const topLevelGradeRoots = useMemo(() => {
+    const list: any[] = [];
+    if (gradeRootFolder) {
+      list.push({ ...gradeRootFolder, __isOwnGradeRoot: true });
+    } else if (student?.grade) {
+      const ownFallback = examLibrary.filter(f => f.grade === student.grade);
+      if (ownFallback.length > 0) {
+        list.push({
+          id: `__own_grade_root_${student.grade}`,
+          drive_id: `__own_grade_root_${student.grade}`,
+          name: student.grade,
+          grade: student.grade,
+          type: 'folder',
+          subFolders: ownFallback,
+          files: [],
+          __isOwnGradeRoot: true,
+        });
+      }
+    }
+    extraGradeRoots.forEach(r => {
+      list.push({ ...r, __isCrossGradeRoot: true });
+    });
+    return list;
+  }, [gradeRootFolder, examLibrary, student?.grade, extraGradeRoots]);
+
+  const crossGradeSignature = extraGradeRoots.map(r => r.drive_id || r.id).join(',');
+
+  const canGoBackFolder = hasCrossGradeRoots
+    ? currentPath.length > 0
+    : gradeRootFolder
+    ? currentPath.length > 1
+    : currentPath.length > 0;
 
   useEffect(() => {
-    if (examLibrary.length > 0 && student?.grade && initializedLibraryGradeRef.current !== student.grade) {
+    if (examLibrary.length === 0 || !student?.grade) return;
+
+    const findNodeById = (nodes: any[], targetId: string): any => {
+      for (const n of nodes) {
+        if ((n.drive_id || n.id) === targetId) return n;
+        if (n.subFolders?.length) {
+          const found = findNodeById(n.subFolders, targetId);
+          if (found) return found;
+        }
+      }
+      return null;
+    };
+
+    if (initializedLibraryGradeRef.current !== student.grade) {
       initializedLibraryGradeRef.current = student.grade;
-      if (gradeRootFolder) {
+      lastCrossGradeSignatureRef.current = crossGradeSignature;
+      if (hasCrossGradeRoots) {
+        setDisplayLibrary(topLevelGradeRoots);
+        setCurrentPath([]);
+      } else if (gradeRootFolder) {
         setDisplayLibrary(sortLibraryDisplayFolders(gradeRootFolder.subFolders || []));
         setCurrentPath([gradeRootFolder]);
       } else {
@@ -1531,8 +1611,30 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
         setDisplayLibrary(sortLibraryDisplayFolders(fallbackList));
         setCurrentPath([]);
       }
+      return;
     }
-  }, [examLibrary, student?.grade, gradeRootFolder]);
+
+    if (lastCrossGradeSignatureRef.current !== crossGradeSignature) {
+      lastCrossGradeSignatureRef.current = crossGradeSignature;
+      if (!hasUserNavigatedLibraryRef.current && !showReviewer) {
+        if (hasCrossGradeRoots) {
+          setDisplayLibrary(topLevelGradeRoots);
+          setCurrentPath([]);
+        } else if (gradeRootFolder) {
+          setDisplayLibrary(sortLibraryDisplayFolders(gradeRootFolder.subFolders || []));
+          setCurrentPath([gradeRootFolder]);
+        }
+      } else if (currentPath.length === 0 && hasCrossGradeRoots) {
+        setDisplayLibrary(topLevelGradeRoots);
+      } else if (currentPath.length > 0) {
+        const activeId = currentPath[currentPath.length - 1]?.drive_id || currentPath[currentPath.length - 1]?.id;
+        const refreshed = activeId ? findNodeById(examLibrary, activeId) : null;
+        if (refreshed?.subFolders) {
+          setDisplayLibrary(sortLibraryDisplayFolders(refreshed.subFolders));
+        }
+      }
+    }
+  }, [examLibrary, student?.grade, gradeRootFolder, hasCrossGradeRoots, topLevelGradeRoots, crossGradeSignature, showReviewer, currentPath]);
 
   const changeMode = (newMode: typeof mode) => {
     if (isTesting) {
@@ -1543,7 +1645,10 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
       flushLibraryAnalyticsSession('manual');
     }
     if (newMode === 'library' && displayLibrary.length === 0 && examLibrary.length > 0 && student?.grade) {
-      if (gradeRootFolder) {
+      if (hasCrossGradeRoots) {
+        setDisplayLibrary(topLevelGradeRoots);
+        setCurrentPath([]);
+      } else if (gradeRootFolder) {
         setDisplayLibrary(sortLibraryDisplayFolders(gradeRootFolder.subFolders || []));
         setCurrentPath([gradeRootFolder]);
       } else {
@@ -1615,16 +1720,21 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
 
   // 개별 폴더 클릭 핸들러 (계층형 권한 체크)
   const handleLibraryFolderClick = (folder: any) => {
-    const isUnlocked = isFolderAccessible(folder, student?.unlocked_folders);
+    const isUnlocked = folder.__isOwnGradeRoot || isFolderAccessible(folder, student?.unlocked_folders);
 
     if (!isUnlocked) {
       alert("🔒 해당 폴더는 아직 시험 전이거나 잠겨있어 접근할 수 없습니다.");
       return;
     }
 
+    hasUserNavigatedLibraryRef.current = true;
+
     if (folder.subFolders && folder.subFolders.length > 0) {
       setCurrentPath(prev => {
-        const base = prev.length === 0 && gradeRootFolder ? [gradeRootFolder] : prev;
+        const base =
+          prev.length === 0 && !hasCrossGradeRoots && gradeRootFolder && (folder.drive_id || folder.id) !== (gradeRootFolder.drive_id || gradeRootFolder.id)
+            ? [gradeRootFolder]
+            : prev;
         return [...base, folder];
       });
       setDisplayLibrary(sortLibraryDisplayFolders(folder.subFolders));
@@ -1650,7 +1760,10 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
     const nextPath = [...currentPath];
     nextPath.pop();
     if (nextPath.length === 0) {
-      if (gradeRootFolder) {
+      if (hasCrossGradeRoots) {
+        setDisplayLibrary(topLevelGradeRoots);
+        setCurrentPath([]);
+      } else if (gradeRootFolder) {
         setDisplayLibrary(sortLibraryDisplayFolders(gradeRootFolder.subFolders || []));
         setCurrentPath([gradeRootFolder]);
       } else {
@@ -2130,25 +2243,69 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
                       </div>
                     ) : (
                       displayLibrary.filter(f => !f.name?.includes('쌍둥이')).map(folder => {
-                      const isUnlocked = isFolderAccessible(folder, student?.unlocked_folders);
+                      const isOwnRoot = Boolean(folder.__isOwnGradeRoot);
+                      const isCrossRoot = Boolean(folder.__isCrossGradeRoot);
+                      const isUnlocked = isOwnRoot || isFolderAccessible(folder, student?.unlocked_folders);
                       const isLocked = !isUnlocked;
 
                       return (
                         <div 
                           key={folder.drive_id || folder.id} 
                           onClick={() => handleLibraryFolderClick(folder)} 
-                          className={`bg-white/5 p-12 rounded-[56px] border border-white/10 transition-all cursor-pointer shadow-3xl group relative overflow-hidden ${isLocked ? 'opacity-40 grayscale' : folder.subFolders?.length > 0 ? 'hover:bg-amber-600' : 'hover:bg-emerald-600'}`}
+                          className={`bg-white/5 p-12 rounded-[56px] border transition-all cursor-pointer shadow-3xl group relative overflow-hidden ${
+                            isLocked
+                              ? 'border-white/10 opacity-40 grayscale'
+                              : isCrossRoot
+                              ? 'border-violet-500/35 hover:bg-violet-600'
+                              : isOwnRoot
+                              ? 'border-emerald-500/30 hover:bg-indigo-600'
+                              : folder.subFolders?.length > 0
+                              ? 'border-white/10 hover:bg-amber-600'
+                              : 'border-white/10 hover:bg-emerald-600'
+                          }`}
                         >
+                          {(isOwnRoot || isCrossRoot) && (
+                            <div className="mb-4">
+                              <span
+                                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-black tracking-wide border ${
+                                  isCrossRoot
+                                    ? 'bg-violet-500/20 text-violet-300 border-violet-400/40 group-hover:bg-white/20 group-hover:text-white group-hover:border-white/30'
+                                    : 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40 group-hover:bg-white/20 group-hover:text-white group-hover:border-white/30'
+                                }`}
+                              >
+                                {isCrossRoot ? '타 학년 · 추가 배정' : '내 학년 · 기본 과정'}
+                              </span>
+                            </div>
+                          )}
                           {isLocked ? (
                             <Lock size={40} className="text-rose-500 mb-8" />
                           ) : (
-                            <Library size={40} className={`mb-8 transition-colors ${folder.subFolders?.length > 0 ? 'text-amber-500 group-hover:text-white' : 'text-emerald-500 group-hover:text-white'}`}/>
+                            <Library
+                              size={40}
+                              className={`mb-8 transition-colors ${
+                                isCrossRoot
+                                  ? 'text-violet-400 group-hover:text-white'
+                                  : isOwnRoot
+                                  ? 'text-emerald-400 group-hover:text-white'
+                                  : folder.subFolders?.length > 0
+                                  ? 'text-amber-500 group-hover:text-white'
+                                  : 'text-emerald-500 group-hover:text-white'
+                              }`}
+                            />
                           )}
                           <div className="text-3xl font-black mb-3 group-hover:translate-x-2 transition-transform leading-tight">
-                            {folder.name}
+                            {isOwnRoot || isCrossRoot
+                              ? (folder.name?.includes('라이브러리') ? folder.name : `${folder.name} 라이브러리`)
+                              : folder.name}
                           </div>
                           <div className="text-[10px] font-bold text-slate-500 group-hover:text-white opacity-60 uppercase tracking-widest">
-                            {isLocked ? 'LOCKED FOLDER' : folder.subFolders?.length > 0 ? `${folder.subFolders.length} folders` : `${folder.files?.length || 0} solutions`}
+                            {isLocked
+                              ? 'LOCKED FOLDER'
+                              : isCrossRoot
+                              ? `${folder.subFolders?.length || 0} folders · 특별 오픈`
+                              : folder.subFolders?.length > 0
+                              ? `${folder.subFolders.length} folders`
+                              : `${folder.files?.length || 0} solutions`}
                           </div>
                           {!isLocked && <ArrowRight className="absolute right-12 bottom-12 opacity-0 group-hover:opacity-100 transition-all text-white" size={40}/>}
                         </div>

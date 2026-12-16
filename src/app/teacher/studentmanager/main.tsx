@@ -156,7 +156,7 @@ export default function StudentManagerMain({
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [selectedStudent, setSelectedStudent] = useState<Student | null>(null);
   const [libraryItems, setLibraryItems] = useState<any[]>([]);
-  const [treeRoots, setTreeRoots] = useState<FolderNode[]>([]);
+  const [modalLibraryGrade, setModalLibraryGrade] = useState<string>('중3');
   const [expandedNodes, setExpandedNodes] = useState<Set<string>>(new Set());
   const [modalLoading, setModalLoading] = useState(false);
 
@@ -610,7 +610,7 @@ export default function StudentManagerMain({
     }
   };
 
-  // 폴더 권한 저장
+  // 폴더 권한 저장 (전체 학년 권한 배열을 OVERWRITE 모드로 안전 저장)
   const saveFolderPermissions = async (folderIds: string[]) => {
     if (!selectedStudent) return;
     setModalLoading(true);
@@ -621,7 +621,8 @@ export default function StudentManagerMain({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ 
           studentId: selectedStudent.id, 
-          unlockedFolders: folderIds 
+          unlockedFolders: folderIds,
+          mode: 'OVERWRITE',
         }),
       });
 
@@ -630,6 +631,8 @@ export default function StudentManagerMain({
           s.id === selectedStudent.id ? { ...s, unlocked_folders: folderIds } : s
         ));
         setIsModalOpen(false);
+      } else {
+        alert('권한 저장에 실패했습니다.');
       }
     } catch (err) {
       alert('권한 저장에 실패했습니다.');
@@ -638,21 +641,32 @@ export default function StudentManagerMain({
     }
   };
 
+  const STANDARD_GRADES = ['중1', '중2', '중3', '고1', '고2', '고3'];
+
+  const resolveBaseGrade = (gradeStr?: string) => {
+    const trimmed = (gradeStr || '').trim();
+    return STANDARD_GRADES.find(g => trimmed.startsWith(g)) || trimmed || '중3';
+  };
+
   const openLockModal = async (student: Student) => {
+    const baseGrade = resolveBaseGrade(student.grade);
     setSelectedStudent(student);
+    setModalLibraryGrade(baseGrade);
     setIsModalOpen(true);
     setModalLoading(true);
     try {
-      const res = await fetch(`/api/drive/library?grade=${encodeURIComponent(student.grade)}`);
+      const res = await fetch('/api/drive/library?grade=ALL');
       const data = await res.json();
       
       const folders = (data.items || []).filter((item: any) => item.type === 'folder');
-      const roots = buildFolderTree(folders, student.grade);
-      setTreeRoots(roots);
       setLibraryItems(folders);
 
+      const initialRoots = buildFolderTree(
+        folders.filter((f: any) => f.grade === baseGrade),
+        baseGrade
+      );
       const initialExpanded = new Set<string>();
-      roots.forEach(r => {
+      initialRoots.forEach(r => {
         initialExpanded.add(r.drive_id);
         r.children.forEach(c => initialExpanded.add(c.drive_id));
       });
@@ -664,9 +678,61 @@ export default function StudentManagerMain({
     }
   };
 
+  const modalGradeTabs = useMemo(() => {
+    const extraGrades = Array.from(
+      new Set(libraryItems.map((f: any) => f.grade).filter((g: any) => g && !STANDARD_GRADES.includes(g)))
+    );
+    return [...STANDARD_GRADES, ...extraGrades];
+  }, [libraryItems]);
+
+  const treeRoots = useMemo(() => {
+    const gradeFolders = libraryItems.filter((f: any) => f.grade === modalLibraryGrade);
+    return buildFolderTree(gradeFolders, modalLibraryGrade);
+  }, [libraryItems, modalLibraryGrade]);
+
+  const folderGradeById = useMemo(() => {
+    const map = new Map<string, string>();
+    libraryItems.forEach((f: any) => {
+      if (f.drive_id && f.grade) map.set(f.drive_id, f.grade);
+    });
+    return map;
+  }, [libraryItems]);
+
+  const unlockedCountByGrade = useMemo(() => {
+    const counts: Record<string, number> = {};
+    (selectedStudent?.unlocked_folders || []).forEach(fid => {
+      const g = folderGradeById.get(fid);
+      if (g) {
+        counts[g] = (counts[g] || 0) + 1;
+      }
+    });
+    return counts;
+  }, [selectedStudent?.unlocked_folders, folderGradeById]);
+
+  const handleSelectModalGradeTab = (nextGrade: string) => {
+    setModalLibraryGrade(nextGrade);
+    const nextRoots = buildFolderTree(
+      libraryItems.filter((f: any) => f.grade === nextGrade),
+      nextGrade
+    );
+    setExpandedNodes(prev => {
+      const next = new Set(prev);
+      nextRoots.forEach(r => {
+        next.add(r.drive_id);
+        r.children.forEach(c => next.add(c.drive_id));
+      });
+      return next;
+    });
+  };
+
   const allTreeIds = useMemo(() => {
     return treeRoots.flatMap(r => getAllDescendantIds(r));
   }, [treeRoots]);
+
+  const currentTabUnlockedCount = useMemo(() => {
+    const current = new Set(selectedStudent?.unlocked_folders || []);
+    return allTreeIds.filter(id => current.has(id)).length;
+  }, [allTreeIds, selectedStudent?.unlocked_folders]);
 
   const isAllTreeSelected = useMemo(() => {
     if (allTreeIds.length === 0) return false;
@@ -702,21 +768,29 @@ export default function StudentManagerMain({
     });
   };
 
+  // 현재 선택된 학년 탭의 폴더만 전체 선택/해제 (타 학년 기존 권한은 보존)
   const handleToggleSelectAll = () => {
     if (!selectedStudent) return;
+    const nextSet = new Set(selectedStudent.unlocked_folders || []);
     if (isAllTreeSelected) {
-      setSelectedStudent({ ...selectedStudent, unlocked_folders: [] });
+      allTreeIds.forEach(id => nextSet.delete(id));
     } else {
-      setSelectedStudent({ ...selectedStudent, unlocked_folders: allTreeIds });
+      allTreeIds.forEach(id => nextSet.add(id));
     }
+    setSelectedStudent({ ...selectedStudent, unlocked_folders: Array.from(nextSet) });
   };
 
   const handleToggleExpandAll = () => {
-    if (expandedNodes.size > 0) {
-      setExpandedNodes(new Set());
-    } else {
-      setExpandedNodes(new Set(allTreeIds));
-    }
+    const anyExpandedInTab = allTreeIds.some(id => expandedNodes.has(id));
+    setExpandedNodes(prev => {
+      const next = new Set(prev);
+      if (anyExpandedInTab) {
+        allTreeIds.forEach(id => next.delete(id));
+      } else {
+        allTreeIds.forEach(id => next.add(id));
+      }
+      return next;
+    });
   };
 
   const getNodeCheckState = (node: FolderNode, unlockedList: string[] = []): 'all' | 'some' | 'none' => {
@@ -959,7 +1033,9 @@ export default function StudentManagerMain({
           s.id === quickGradeStudent.id ? { 
             ...s, 
             grade: trimmed, 
-            unlocked_folders: quickResetFolders ? [] : s.unlocked_folders 
+            unlocked_folders: quickResetFolders
+              ? (data.updatedUnlockedMap?.[quickGradeStudent.id] ?? [])
+              : s.unlocked_folders 
           } : s
         ));
         setQuickGradeStudent(null);
@@ -1065,37 +1141,96 @@ export default function StudentManagerMain({
   return (
     <div className="p-8 max-w-[1200px] mx-auto animate-in fade-in slide-in-from-bottom-4 duration-700">
       
-      {/* 🔐 회차 및 폴더 관리 설정창 (계층형 트리 구조) */}
+      {/* 🔐 회차 및 폴더 관리 설정창 (계층형 트리 구조 + 학년 구분 없는 권한 부여) */}
       {isModalOpen && selectedStudent && (
         <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
           <div className="absolute inset-0 bg-slate-900/80 backdrop-blur-sm" onClick={() => setIsModalOpen(false)} />
           
           <div 
-            className="relative bg-white w-full max-w-2xl rounded-[32px] shadow-2xl flex flex-col animate-in zoom-in duration-200"
-            style={{ maxHeight: '82vh' }} 
+            className="relative bg-white w-full max-w-2xl rounded-[32px] shadow-2xl flex flex-col animate-in zoom-in duration-200 overflow-hidden"
+            style={{ maxHeight: '86vh' }} 
           >
-            <div className="shrink-0 p-6 border-b border-slate-100 flex justify-between items-center bg-slate-50/50 rounded-t-[32px]">
+            <div className="shrink-0 p-6 pb-4 border-b border-slate-100 flex justify-between items-center bg-slate-50/50 rounded-t-[32px]">
               <div>
-                <h2 className="text-2xl font-black text-slate-800 tracking-tighter italic uppercase leading-none">
-                  {selectedStudent.name} <span className="text-indigo-600 font-bold ml-1 text-xl">회차 및 폴더 관리</span>
+                <h2 className="text-2xl font-black text-slate-800 tracking-tighter italic uppercase leading-none flex items-center gap-2 flex-wrap">
+                  <span>{selectedStudent.name}</span>
+                  <span className="text-xs px-2.5 py-1 rounded-lg bg-indigo-100 text-indigo-700 font-black not-italic">
+                    {selectedStudent.grade}
+                  </span>
+                  <span className="text-indigo-600 font-bold text-xl not-italic">회차 및 폴더 관리</span>
                 </h2>
-                <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mt-1">Hierarchical Library Permission Access</p>
+                <p className="text-[11px] font-bold text-slate-400 mt-1.5">
+                  학년 구분 없이 타 학년 폴더 권한을 추가·관리할 수 있습니다
+                </p>
               </div>
-              <button onClick={() => setIsModalOpen(false)} className="w-10 h-10 rounded-full bg-white shadow-sm flex items-center justify-center text-slate-400 hover:text-rose-500 transition-colors">
+              <button onClick={() => setIsModalOpen(false)} className="w-10 h-10 rounded-full bg-white shadow-sm flex items-center justify-center text-slate-400 hover:text-rose-500 transition-colors cursor-pointer">
                 <X size={20} />
               </button>
             </div>
 
-            <div className="shrink-0 px-6 py-3 bg-slate-50/90 border-b border-slate-100 flex items-center justify-between text-xs">
-              <span className="font-bold text-slate-500">
-                열린 폴더: <strong className="text-indigo-600 font-black">{(selectedStudent.unlocked_folders || []).length}</strong> / {allTreeIds.length}개
-              </span>
+            {/* 학년 전환 탭 + 타 학년 안내 배너 */}
+            <div className="shrink-0 px-6 py-3 bg-white border-b border-slate-100 space-y-2.5">
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 scrollbar-none">
+                {modalGradeTabs.map(g => {
+                  const isStudentOwn = resolveBaseGrade(selectedStudent.grade) === g;
+                  const countInGrade = unlockedCountByGrade[g] || 0;
+                  const isActive = modalLibraryGrade === g;
+                  return (
+                    <button
+                      key={g}
+                      type="button"
+                      onClick={() => handleSelectModalGradeTab(g)}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-black transition-all shrink-0 flex items-center gap-1.5 cursor-pointer border ${
+                        isActive
+                          ? isStudentOwn
+                            ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm'
+                            : 'bg-violet-600 text-white border-violet-600 shadow-sm'
+                          : 'bg-slate-50 text-slate-600 border-slate-200 hover:border-indigo-300'
+                      }`}
+                    >
+                      <span>{g}{isStudentOwn ? ' (본인)' : ''}</span>
+                      {countInGrade > 0 && (
+                        <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-black ${
+                          isActive
+                            ? 'bg-white/25 text-white'
+                            : isStudentOwn
+                            ? 'bg-indigo-100 text-indigo-700'
+                            : 'bg-violet-100 text-violet-700'
+                        }`}>
+                          {countInGrade}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {modalLibraryGrade !== resolveBaseGrade(selectedStudent.grade) && (
+                <div className="px-3.5 py-2 rounded-xl bg-violet-50 border border-violet-200/80 text-[11px] font-bold text-violet-800 flex items-center gap-2">
+                  <Sparkles size={14} className="text-violet-600 shrink-0" />
+                  <span>
+                    타 학년(<strong>{modalLibraryGrade}</strong>) 과정 선택 중 · 권한을 부여하면 학생 라이브러리의 <strong>{modalLibraryGrade}</strong> 루트 폴더에서 열람할 수 있습니다.
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <div className="shrink-0 px-6 py-2.5 bg-slate-50/90 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-bold text-slate-500">
+                  [{modalLibraryGrade}] 열린 폴더: <strong className="text-indigo-600 font-black">{currentTabUnlockedCount}</strong> / {allTreeIds.length}개
+                </span>
+                <span className="text-slate-300">|</span>
+                <span className="font-bold text-slate-500">
+                  전체 합계: <strong className="text-violet-700 font-black">{(selectedStudent.unlocked_folders || []).length}개</strong>
+                </span>
+              </div>
               <button
                 type="button"
                 onClick={handleToggleExpandAll}
-                className="text-[11px] font-bold text-indigo-600 hover:text-indigo-800 bg-white px-3 py-1.5 rounded-lg border border-slate-200 shadow-xs transition-all"
+                className="text-[11px] font-bold text-indigo-600 hover:text-indigo-800 bg-white px-3 py-1.5 rounded-lg border border-slate-200 shadow-xs transition-all cursor-pointer"
               >
-                {expandedNodes.size > 0 ? '모두 접기' : '모두 펼치기'}
+                {allTreeIds.some(id => expandedNodes.has(id)) ? '모두 접기' : '모두 펼치기'}
               </button>
             </div>
             
@@ -1108,22 +1243,24 @@ export default function StudentManagerMain({
                 </div>
               ) : (
                 <div className="h-full flex items-center justify-center py-20">
-                  <p className="text-center text-slate-400 font-bold italic text-lg">폴더 데이터가 없습니다.</p>
+                  <p className="text-center text-slate-400 font-bold italic text-lg">{modalLibraryGrade} 폴더 데이터가 없습니다.</p>
                 </div>
               )}
             </div>
 
-            <div className="shrink-0 p-6 bg-slate-50 border-t border-slate-100 flex gap-3 rounded-b-[32px]">
+            <div className="shrink-0 p-5 sm:p-6 bg-slate-50 border-t border-slate-100 flex flex-col sm:flex-row items-stretch sm:items-center gap-3 rounded-b-[32px]">
               <button 
+                type="button"
                 onClick={handleToggleSelectAll}
-                className="w-28 sm:w-32 py-4 bg-white border-2 border-slate-200 text-slate-600 font-black rounded-xl text-xs uppercase hover:bg-slate-100 transition-all shadow-sm"
+                className="px-4 py-3.5 bg-white border-2 border-slate-200 text-slate-600 font-black rounded-xl text-xs hover:bg-slate-100 transition-all shadow-sm shrink-0 cursor-pointer"
               >
-                {isAllTreeSelected ? '전체 해제' : '전체 선택'}
+                {isAllTreeSelected ? `${modalLibraryGrade} 전체 해제` : `${modalLibraryGrade} 전체 선택`}
               </button>
               <button 
+                type="button"
                 onClick={() => saveFolderPermissions(selectedStudent.unlocked_folders || [])}
                 disabled={modalLoading}
-                className="flex-1 bg-slate-900 text-white font-black py-4 rounded-xl shadow-xl hover:bg-indigo-600 transition-all flex items-center justify-center gap-2 text-sm sm:text-base uppercase tracking-wider"
+                className="flex-1 bg-slate-900 text-white font-black py-3.5 rounded-xl shadow-xl hover:bg-indigo-600 transition-all flex items-center justify-center gap-2 text-sm sm:text-base uppercase tracking-wider cursor-pointer"
               >
                 {modalLoading ? <Loader2 size={18} className="animate-spin" /> : 'Save Permissions'}
               </button>
@@ -1241,9 +1378,9 @@ export default function StudentManagerMain({
                   onChange={e => setTargetResetFolders(e.target.checked)}
                   className="rounded text-indigo-600 focus:ring-indigo-500 w-4 h-4"
                 />
-                <span>이전 학년 라이브러리 폴더 권한 초기화 <span className="text-indigo-600 font-extrabold">(권장)</span></span>
+                <span>이전 학년 라이브러리 폴더 권한 초기화 <span className="text-indigo-600 font-extrabold">(상위·선행 학년 권한 유지)</span></span>
               </label>
-              <p className="text-[10px] text-slate-400 pl-6 leading-snug">새 학년 진입 시 기존 학년 폴더 잠금 권한을 정리하고 잠금 상태로 시작합니다.</p>
+              <p className="text-[10px] text-slate-400 pl-6 leading-snug">새 학년 미만(하위 학년) 폴더 권한만 정리하고, 목표 학년 이상(선행 오픈) 폴더 권한은 그대로 유지합니다.</p>
 
               <label className="flex items-center gap-2.5 cursor-pointer font-bold text-slate-700 pt-1">
                 <input
@@ -1369,9 +1506,9 @@ export default function StudentManagerMain({
                     onChange={e => setPromoteResetFolders(e.target.checked)}
                     className="rounded text-indigo-600 focus:ring-indigo-500 w-4 h-4"
                   />
-                  <span>이전 학년 라이브러리 폴더 권한 초기화 <span className="text-indigo-600 font-extrabold">(권장)</span></span>
+                  <span>이전 학년 라이브러리 폴더 권한 초기화 <span className="text-indigo-600 font-extrabold">(상위 학년 유지)</span></span>
                 </label>
-                <p className="text-[10px] text-slate-400 pl-6 leading-snug">새 학년 진입 시 기존 학년 폴더 잠금 권한을 정리하고 잠금 상태로 시작합니다.</p>
+                <p className="text-[10px] text-slate-400 pl-6 leading-snug">새 학년 미만(하위 학년) 폴더 권한만 정리하고, 상위·선행 학년 폴더 권한은 그대로 유지합니다.</p>
 
                 <label className="flex items-center gap-2.5 cursor-pointer font-bold text-slate-700 pt-1">
                   <input
@@ -1476,7 +1613,7 @@ export default function StudentManagerMain({
                   onChange={e => setQuickResetFolders(e.target.checked)}
                   className="rounded text-indigo-600 focus:ring-indigo-500 w-3.5 h-3.5"
                 />
-                <span className="text-[11px]">이전 학년 폴더 권한 초기화</span>
+                <span className="text-[11px]">이전 학년 폴더 권한 초기화 (상위 학년 유지)</span>
               </label>
               <label className="flex items-center gap-2 cursor-pointer font-bold text-slate-700">
                 <input
@@ -1750,6 +1887,11 @@ export default function StudentManagerMain({
                                     <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-slate-100 text-slate-600">
                                       {st.grade}
                                     </span>
+                                    {!st.grade.startsWith(batchLibraryGrade) && (
+                                      <span className="text-[10px] font-black px-1.5 py-0.2 rounded bg-violet-100 text-violet-700 border border-violet-200/70">
+                                        타 학년
+                                      </span>
+                                    )}
                                   </div>
                                   <div className="text-[10px] text-slate-400 font-semibold truncate mt-0.5">
                                     현재 {(st.unlocked_folders || []).length}개 오픈됨
