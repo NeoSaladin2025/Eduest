@@ -157,6 +157,7 @@ export default function StudentManagerMain({
   const [selectedStudent, setSelectedStudent] = useState<Student | null>(null);
   const [libraryItems, setLibraryItems] = useState<any[]>([]);
   const [modalLibraryGrade, setModalLibraryGrade] = useState<string>('중3');
+  const [modalAutoCheckSubfolders, setModalAutoCheckSubfolders] = useState<boolean>(true);
   const [expandedNodes, setExpandedNodes] = useState<Set<string>>(new Set());
   const [modalLoading, setModalLoading] = useState(false);
 
@@ -180,9 +181,11 @@ export default function StudentManagerMain({
   const [targetSaving, setTargetSaving] = useState(false);
 
   // ----------------------------------------------------
-  // 🌟 [오라버니 요청] 신규 일괄 폴더 권한 관리 모달 상태 및 핸들러 (폴더 중심 + Diff 기반 안전 저장)
+  // 🌟 [오라버니 요청] 일괄 폴더 권한 관리 모달 상태 및 핸들러 (폴더 중심 다중 선택 + 하위 자동체크 + Diff 기반 안전 저장)
   const [isBatchFolderModalOpen, setIsBatchFolderModalOpen] = useState(false);
-  const [selectedBatchFolder, setSelectedBatchFolder] = useState<FolderNode | null>(null);
+  const [selectedBatchFolderIds, setSelectedBatchFolderIds] = useState<Set<string>>(new Set());
+  const [primaryBatchFolder, setPrimaryBatchFolder] = useState<FolderNode | null>(null);
+  const [batchAutoCheckSubfolders, setBatchAutoCheckSubfolders] = useState<boolean>(true);
   const [pendingBatchStudentIds, setPendingBatchStudentIds] = useState<Set<string>>(new Set());
   
   const [batchLibraryGrade, setBatchLibraryGrade] = useState<string>('고2');
@@ -202,7 +205,7 @@ export default function StudentManagerMain({
   };
 
   // 일괄 모달용 라이브러리 폴더 트리 불러오기
-  const fetchBatchLibraryTree = async (targetGrade: string, autoSelectFirst: boolean = false) => {
+  const fetchBatchLibraryTree = async (targetGrade: string) => {
     setBatchLoading(true);
     try {
       const res = await fetch(`/api/drive/library?grade=${encodeURIComponent(targetGrade)}`);
@@ -218,15 +221,9 @@ export default function StudentManagerMain({
         (r.children || []).forEach(c => defaultExpanded.add(c.drive_id));
       });
       setBatchExpandedNodes(defaultExpanded);
-
-      if (autoSelectFirst && roots.length > 0) {
-        const firstTarget = roots[0].children.length > 0 ? roots[0].children[0] : roots[0];
-        setSelectedBatchFolder(firstTarget);
-        setPendingBatchStudentIds(new Set());
-      } else if (roots.length === 0) {
-        setSelectedBatchFolder(null);
-        setPendingBatchStudentIds(new Set());
-      }
+      setSelectedBatchFolderIds(new Set());
+      setPrimaryBatchFolder(null);
+      setPendingBatchStudentIds(new Set());
     } catch (err) {
       console.error('Failed to load batch library tree:', err);
     } finally {
@@ -240,10 +237,11 @@ export default function StudentManagerMain({
     setBatchLibraryGrade(initialGrade);
     setBatchStudentGradeFilter(initialGrade);
     setBatchStudentSearch('');
-    setSelectedBatchFolder(null);
+    setSelectedBatchFolderIds(new Set());
+    setPrimaryBatchFolder(null);
     setPendingBatchStudentIds(new Set()); // 자동 전체선택 없이 빈 상태로 시작!
     setIsBatchFolderModalOpen(true);
-    fetchBatchLibraryTree(initialGrade, true);
+    fetchBatchLibraryTree(initialGrade);
   };
 
   // 일괄 모달 내 트리 노드 펼침 토글
@@ -254,6 +252,49 @@ export default function StudentManagerMain({
       else next.add(nodeId);
       return next;
     });
+  };
+
+  // 일괄 모달 내 폴더 체크/해제 (하위 폴더 자동 체크 ON/OFF 지원)
+  const toggleBatchFolderSelection = (node: FolderNode) => {
+    const targetIds = batchAutoCheckSubfolders ? getAllDescendantIds(node) : [node.drive_id];
+    const allChecked = targetIds.every(id => selectedBatchFolderIds.has(id));
+
+    setSelectedBatchFolderIds(prev => {
+      const next = new Set(prev);
+      if (allChecked) {
+        targetIds.forEach(id => next.delete(id));
+      } else {
+        targetIds.forEach(id => next.add(id));
+      }
+      return next;
+    });
+
+    if (!allChecked) {
+      setPrimaryBatchFolder(node);
+    } else if (primaryBatchFolder?.drive_id === node.drive_id) {
+      setPrimaryBatchFolder(null);
+    }
+  };
+
+  const targetBatchFolderIds = useMemo(() => {
+    return Array.from(selectedBatchFolderIds);
+  }, [selectedBatchFolderIds]);
+
+  const getStudentBatchOwnership = (st: Student) => {
+    const total = targetBatchFolderIds.length;
+    if (total === 0) {
+      return { ownedCount: 0, total: 0, missingCount: 0, isFullOwned: false, isPartialOwned: false };
+    }
+    const unlockedSet = new Set(st.unlocked_folders || []);
+    const ownedCount = targetBatchFolderIds.filter(id => unlockedSet.has(id)).length;
+    const missingCount = total - ownedCount;
+    return {
+      ownedCount,
+      total,
+      missingCount,
+      isFullOwned: ownedCount === total,
+      isPartialOwned: ownedCount > 0 && ownedCount < total,
+    };
   };
 
   // 일괄 모달 내 학생 필터링
@@ -267,36 +308,44 @@ export default function StudentManagerMain({
     });
   }, [students, batchStudentGradeFilter, batchStudentSearch]);
 
-  // 🌟 Diff 감지: 현재 선택된 대상 폴더에 대해 신규로 권한 부여 대기 중인 학생들 (기존에 이미 권한이 없는 학생만 엄선)
-  const newlyGrantedStudents = useMemo(() => {
-    if (!selectedBatchFolder) return [];
-    const targetFolderId = selectedBatchFolder.drive_id;
-    return students.filter(s => 
-      pendingBatchStudentIds.has(s.id) && 
-      !(s.unlocked_folders || []).includes(targetFolderId)
-    );
-  }, [students, pendingBatchStudentIds, selectedBatchFolder]);
+  const batchFullOwnedCountInFilter = useMemo(() => {
+    if (targetBatchFolderIds.length === 0) return 0;
+    return batchFilteredStudents.filter(s => getStudentBatchOwnership(s).isFullOwned).length;
+  }, [batchFilteredStudents, targetBatchFolderIds]);
 
-  // 현재 필터된 학생 중 권한이 아직 없는 학생들 (미보유자 일괄 부여 버튼용)
-  const unassignedStudentsInFilter = useMemo(() => {
-    if (!selectedBatchFolder) return [];
-    const targetFolderId = selectedBatchFolder.drive_id;
-    return batchFilteredStudents.filter(st => {
-      const hasExisting = (st.unlocked_folders || []).includes(targetFolderId);
-      const isPending = pendingBatchStudentIds.has(st.id);
-      return !hasExisting && !isPending;
+  const batchPartialOwnedCountInFilter = useMemo(() => {
+    if (targetBatchFolderIds.length === 0) return 0;
+    return batchFilteredStudents.filter(s => getStudentBatchOwnership(s).isPartialOwned).length;
+  }, [batchFilteredStudents, targetBatchFolderIds]);
+
+  // 🌟 Diff 감지: 현재 선택된 대상 폴더들에 대해 신규(또는 부족분) 권한 부여 대기 중인 학생들
+  const newlyGrantedStudents = useMemo(() => {
+    if (targetBatchFolderIds.length === 0) return [];
+    return students.filter(s => {
+      if (!pendingBatchStudentIds.has(s.id)) return false;
+      const unlockedSet = new Set(s.unlocked_folders || []);
+      return targetBatchFolderIds.some(fid => !unlockedSet.has(fid));
     });
-  }, [batchFilteredStudents, selectedBatchFolder, pendingBatchStudentIds]);
+  }, [students, pendingBatchStudentIds, targetBatchFolderIds]);
+
+  // 현재 필터된 학생 중 선택 폴더 일부 또는 전체가 없는 학생들 (미보유자 일괄 부여 버튼용)
+  const unassignedStudentsInFilter = useMemo(() => {
+    if (targetBatchFolderIds.length === 0) return [];
+    return batchFilteredStudents.filter(st => {
+      const { isFullOwned } = getStudentBatchOwnership(st);
+      const isPending = pendingBatchStudentIds.has(st.id);
+      return !isFullOwned && !isPending;
+    });
+  }, [batchFilteredStudents, targetBatchFolderIds, pendingBatchStudentIds]);
 
   // 미보유자 전체 부여 핸들러
   const handleGrantAllUnassigned = () => {
-    if (!selectedBatchFolder) return;
-    const targetFolderId = selectedBatchFolder.drive_id;
+    if (targetBatchFolderIds.length === 0) return;
     setPendingBatchStudentIds(prev => {
       const next = new Set(prev);
       batchFilteredStudents.forEach(st => {
-        const hasExisting = (st.unlocked_folders || []).includes(targetFolderId);
-        if (!hasExisting) {
+        const { isFullOwned } = getStudentBatchOwnership(st);
+        if (!isFullOwned) {
           next.add(st.id);
         }
       });
@@ -306,8 +355,8 @@ export default function StudentManagerMain({
 
   // 일괄 권한 최종 저장 핸들러 (Diff 기반 안전 저장: 변경된 학생만 PATCH 호출 및 기존 폴더 유지)
   const handleApplyBatchFolderPermissions = async () => {
-    if (!selectedBatchFolder) {
-      alert('대상 라이브러리 폴더를 선택해주세요.');
+    if (targetBatchFolderIds.length === 0) {
+      alert('대상 라이브러리 폴더를 최소 1개 이상 선택해주세요.');
       return;
     }
     if (newlyGrantedStudents.length === 0) {
@@ -318,14 +367,13 @@ export default function StudentManagerMain({
     setBatchSaving(true);
     try {
       const targetStudentIds = newlyGrantedStudents.map(s => s.id);
-      const targetFolderId = selectedBatchFolder.drive_id;
 
       const res = await fetch('/api/drive/library', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           studentIds: targetStudentIds,
-          unlockedFolders: [targetFolderId],
+          unlockedFolders: targetBatchFolderIds,
           mode: 'ADD', // diff 기반 안전 추가 (기존 unlocked_folders 절대 보존)
         }),
       });
@@ -340,7 +388,7 @@ export default function StudentManagerMain({
       setStudents(prev => prev.map(s => {
         if (targetSet.has(s.id)) {
           const currentList = Array.isArray(s.unlocked_folders) ? s.unlocked_folders : [];
-          const merged = Array.from(new Set([...currentList, targetFolderId]));
+          const merged = Array.from(new Set([...currentList, ...targetBatchFolderIds]));
           return { ...s, unlocked_folders: merged };
         }
         return s;
@@ -348,13 +396,20 @@ export default function StudentManagerMain({
 
       setIsBatchFolderModalOpen(false);
       setPendingBatchStudentIds(new Set());
+      setSelectedBatchFolderIds(new Set());
+      setPrimaryBatchFolder(null);
 
       const studentNames = newlyGrantedStudents.map(s => s.name);
       const nameSummary = studentNames.length <= 3 
         ? studentNames.join(', ') 
         : `${studentNames.slice(0, 3).join(', ')} 외 ${studentNames.length - 3}명`;
+      const folderLabel = primaryBatchFolder
+        ? (targetBatchFolderIds.length > 1
+            ? `${primaryBatchFolder.name} 등 ${targetBatchFolderIds.length}개 폴더`
+            : primaryBatchFolder.name)
+        : `${targetBatchFolderIds.length}개 폴더`;
 
-      const msg = `🎉 [${selectedBatchFolder.name}] 권한이 ${nameSummary} (${targetStudentIds.length}명)에게 안전하게 DB 반영되었습니다!`;
+      const msg = `🎉 [${folderLabel}] 권한이 ${nameSummary} (${targetStudentIds.length}명)에게 안전하게 DB 반영되었습니다!`;
       setBatchToastMsg(msg);
       setTimeout(() => setBatchToastMsg(null), 4000);
     } catch (err: any) {
@@ -365,23 +420,28 @@ export default function StudentManagerMain({
     }
   };
 
-  // 일괄 모달용 계층형 트리 렌더러 (폴더 선택 중심)
+  // 일괄 모달용 계층형 트리 렌더러 (체크박스 다중 선택 + 하위 자동체크 지원)
   const renderBatchTreeNode = (node: FolderNode, depth: number = 0) => {
     const isExpanded = batchExpandedNodes.has(node.drive_id);
-    const isSelected = selectedBatchFolder?.drive_id === node.drive_id;
     const hasChildren = node.children.length > 0;
+    const subIds = getAllDescendantIds(node);
+    const selfChecked = selectedBatchFolderIds.has(node.drive_id);
+    const checkedSubCount = subIds.filter(id => selectedBatchFolderIds.has(id)).length;
+    const isAllChecked = checkedSubCount === subIds.length && subIds.length > 0;
+    const isPartialChecked = checkedSubCount > 0 && !isAllChecked;
     const studentCount = getFolderStudentCount(node.drive_id);
 
     return (
       <div key={node.drive_id} className="w-full">
         <div 
-          onClick={() => {
-            setSelectedBatchFolder(node);
-            setPendingBatchStudentIds(new Set());
-          }}
+          onClick={() => toggleBatchFolderSelection(node)}
           className={`flex items-center gap-2 px-3 py-2 rounded-xl transition-all select-none border cursor-pointer ${
-            isSelected
-              ? 'bg-violet-600 text-white border-violet-600 shadow-md ring-2 ring-violet-300'
+            isAllChecked
+              ? 'bg-violet-600 text-white border-violet-600 shadow-md ring-2 ring-violet-300/70'
+              : selfChecked
+              ? 'bg-violet-100 text-violet-950 border-violet-400 shadow-xs'
+              : isPartialChecked
+              ? 'bg-violet-50/70 border-violet-200 text-slate-800'
               : depth === 0
               ? 'bg-slate-50 border-slate-200 hover:border-slate-300 hover:bg-slate-100/70 text-slate-800'
               : 'bg-white hover:bg-slate-50 border-slate-100 hover:border-slate-200 text-slate-700'
@@ -395,7 +455,7 @@ export default function StudentManagerMain({
                 toggleBatchExpand(node.drive_id);
               }}
               className={`p-1 rounded-lg transition-all shrink-0 cursor-pointer ${
-                isSelected
+                isAllChecked
                   ? 'text-white/80 hover:text-white hover:bg-white/20'
                   : 'text-slate-400 hover:text-slate-700 hover:bg-slate-200/60'
               }`}
@@ -407,19 +467,29 @@ export default function StudentManagerMain({
           )}
 
           <div className="flex items-center gap-2 flex-1 min-w-0">
+            {isAllChecked ? (
+              <CheckSquare size={18} className="text-white shrink-0" />
+            ) : selfChecked ? (
+              <CheckSquare size={18} className="text-violet-600 shrink-0" />
+            ) : isPartialChecked ? (
+              <MinusSquare size={18} className="text-violet-500 shrink-0" />
+            ) : (
+              <Square size={18} className="text-slate-300 shrink-0" />
+            )}
+
             {hasChildren ? (
               isExpanded ? (
-                <FolderOpen size={17} className={isSelected ? 'text-white shrink-0' : 'text-amber-500 shrink-0'} />
+                <FolderOpen size={17} className={isAllChecked ? 'text-white shrink-0' : 'text-amber-500 shrink-0'} />
               ) : (
-                <Folder size={17} className={isSelected ? 'text-white shrink-0' : 'text-amber-500 shrink-0'} />
+                <Folder size={17} className={isAllChecked ? 'text-white shrink-0' : 'text-amber-500 shrink-0'} />
               )
             ) : (
-              <Folder size={15} className={isSelected ? 'text-white/80 shrink-0' : 'text-slate-400 shrink-0'} />
+              <Folder size={15} className={isAllChecked ? 'text-white/80 shrink-0' : 'text-slate-400 shrink-0'} />
             )}
 
             <span 
               className={`truncate text-xs ${
-                isSelected 
+                isAllChecked 
                   ? 'font-black text-white' 
                   : depth === 0 
                   ? 'font-black text-slate-800' 
@@ -433,9 +503,14 @@ export default function StudentManagerMain({
           </div>
 
           <div className="flex items-center gap-1.5 ml-auto shrink-0">
+            {selfChecked && isPartialChecked && (
+              <span className="text-[10px] font-black px-1.5 py-0.5 rounded-md bg-violet-600 text-white">
+                이 폴더만
+              </span>
+            )}
             {studentCount > 0 && (
               <span className={`text-[10px] font-extrabold px-1.5 py-0.5 rounded-md ${
-                isSelected 
+                isAllChecked 
                   ? 'bg-white/20 text-white border border-white/20' 
                   : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
               }`}>
@@ -444,7 +519,7 @@ export default function StudentManagerMain({
             )}
             {hasChildren && (
               <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full ${
-                isSelected 
+                isAllChecked 
                   ? 'bg-white/20 text-white' 
                   : 'bg-slate-100 text-slate-500 border border-slate-200'
               }`}>
@@ -743,14 +818,14 @@ export default function StudentManagerMain({
   const toggleNodeSelection = (node: FolderNode) => {
     if (!selectedStudent) return;
     const currentUnlocked = new Set(selectedStudent.unlocked_folders || []);
-    const subIds = getAllDescendantIds(node);
+    const targetIds = modalAutoCheckSubfolders ? getAllDescendantIds(node) : [node.drive_id];
 
-    const isAllChecked = subIds.every(id => currentUnlocked.has(id));
+    const isAllChecked = targetIds.every(id => currentUnlocked.has(id));
 
     if (isAllChecked) {
-      subIds.forEach(id => currentUnlocked.delete(id));
+      targetIds.forEach(id => currentUnlocked.delete(id));
     } else {
-      subIds.forEach(id => currentUnlocked.add(id));
+      targetIds.forEach(id => currentUnlocked.add(id));
     }
 
     setSelectedStudent({
@@ -1052,6 +1127,8 @@ export default function StudentManagerMain({
 
   const renderTreeNode = (node: FolderNode, depth: number = 0) => {
     const isExpanded = expandedNodes.has(node.drive_id);
+    const unlockedSet = new Set(selectedStudent?.unlocked_folders || []);
+    const selfChecked = unlockedSet.has(node.drive_id);
     const checkState = getNodeCheckState(node, selectedStudent?.unlocked_folders);
     const hasChildren = node.children.length > 0;
 
@@ -1062,12 +1139,12 @@ export default function StudentManagerMain({
             depth === 0
               ? checkState === 'all'
                 ? 'bg-indigo-50/90 border-indigo-300 shadow-xs'
-                : checkState === 'some'
+                : selfChecked || checkState === 'some'
                 ? 'bg-indigo-50/40 border-indigo-200'
                 : 'bg-slate-50 border-slate-200 hover:border-slate-300'
               : checkState === 'all'
               ? 'bg-indigo-50/70 border-indigo-200'
-              : checkState === 'some'
+              : selfChecked || checkState === 'some'
               ? 'bg-indigo-50/30 border-indigo-100'
               : 'bg-white hover:bg-slate-50 border-slate-100 hover:border-slate-200'
           }`}
@@ -1093,6 +1170,8 @@ export default function StudentManagerMain({
           >
             {checkState === 'all' ? (
               <CheckSquare size={20} className="text-indigo-600 shrink-0" />
+            ) : selfChecked ? (
+              <CheckSquare size={20} className="text-indigo-500 shrink-0" />
             ) : checkState === 'some' ? (
               <MinusSquare size={20} className="text-indigo-500 shrink-0" />
             ) : (
@@ -1116,10 +1195,16 @@ export default function StudentManagerMain({
                   : depth === 1 
                   ? 'text-sm font-bold text-slate-700' 
                   : 'text-sm font-semibold text-slate-600'
-              } ${checkState === 'all' ? 'text-indigo-900 font-black' : ''}`}
+              } ${checkState === 'all' || selfChecked ? 'text-indigo-900 font-black' : ''}`}
             >
               {node.name}
             </span>
+
+            {hasChildren && selfChecked && checkState === 'some' && (
+              <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-700 border border-indigo-200 shrink-0">
+                이 폴더만
+              </span>
+            )}
 
             {hasChildren && (
               <span className="ml-auto text-[11px] font-bold text-slate-400 bg-white/80 border border-slate-200 px-2.5 py-0.5 rounded-full shrink-0">
@@ -1225,13 +1310,35 @@ export default function StudentManagerMain({
                   전체 합계: <strong className="text-violet-700 font-black">{(selectedStudent.unlocked_folders || []).length}개</strong>
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={handleToggleExpandAll}
-                className="text-[11px] font-bold text-indigo-600 hover:text-indigo-800 bg-white px-3 py-1.5 rounded-lg border border-slate-200 shadow-xs transition-all cursor-pointer"
-              >
-                {allTreeIds.some(id => expandedNodes.has(id)) ? '모두 접기' : '모두 펼치기'}
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={modalAutoCheckSubfolders}
+                  onClick={() => setModalAutoCheckSubfolders(prev => !prev)}
+                  className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-white border border-slate-200 hover:border-indigo-300 transition-all cursor-pointer shadow-2xs"
+                  title="ON: 상위 폴더 체크 시 하위 폴더 전체 자동 체크 / OFF: 선택한 폴더만 개별 체크"
+                >
+                  <span className="text-[11px] font-black text-slate-600">하위 자동체크</span>
+                  <span className={`relative inline-flex h-4 w-8 items-center rounded-full transition-colors ${
+                    modalAutoCheckSubfolders ? 'bg-indigo-600' : 'bg-slate-300'
+                  }`}>
+                    <span className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform shadow-2xs ${
+                      modalAutoCheckSubfolders ? 'translate-x-4' : 'translate-x-0.5'
+                    }`} />
+                  </span>
+                  <span className={`text-[10px] font-black ${modalAutoCheckSubfolders ? 'text-indigo-600' : 'text-slate-400'}`}>
+                    {modalAutoCheckSubfolders ? 'ON' : 'OFF'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleToggleExpandAll}
+                  className="text-[11px] font-bold text-indigo-600 hover:text-indigo-800 bg-white px-3 py-1.5 rounded-lg border border-slate-200 shadow-xs transition-all cursor-pointer"
+                >
+                  {allTreeIds.some(id => expandedNodes.has(id)) ? '모두 접기' : '모두 펼치기'}
+                </button>
+              </div>
             </div>
             
             <div className="flex-1 p-6 bg-white overflow-y-auto">
@@ -1685,28 +1792,51 @@ export default function StudentManagerMain({
               {/* [좌측 패널] 1. 대상 라이브러리 폴더 선택 */}
               <div className="md:col-span-5 flex flex-col h-full overflow-hidden bg-slate-50/40">
                 {/* 좌측 헤더 */}
-                <div className="p-4 border-b border-slate-100 bg-white/70 space-y-3 shrink-0">
-                  <div className="flex items-center justify-between">
+                <div className="p-4 border-b border-slate-100 bg-white/70 space-y-2.5 shrink-0">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
                     <span className="text-xs font-black text-slate-800 flex items-center gap-1.5 uppercase tracking-wide">
                       <FolderOpen size={15} className="text-violet-600" />
                       1. 대상 라이브러리 폴더 선택
                     </span>
-                    {selectedBatchFolder && (
-                      <span className="text-[11px] font-black text-violet-700 bg-violet-100/80 px-2 py-0.5 rounded-md border border-violet-200">
-                        선택됨
+
+                    {/* 🌟 하위 폴더 자동 체크 ON/OFF 토글 */}
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={batchAutoCheckSubfolders}
+                      onClick={() => setBatchAutoCheckSubfolders(prev => !prev)}
+                      className="flex items-center gap-2 px-2.5 py-1 rounded-xl bg-white border border-slate-200 hover:border-violet-300 transition-all cursor-pointer shadow-2xs"
+                      title="ON: 상위 폴더 클릭 시 모든 하위 폴더를 자동으로 체크합니다. / OFF: 클릭한 폴더 1개만 체크합니다."
+                    >
+                      <span className="text-[11px] font-black text-slate-700">하위 폴더 자동 체크</span>
+                      <span className={`relative inline-flex h-4.5 w-8.5 items-center rounded-full transition-colors ${
+                        batchAutoCheckSubfolders ? 'bg-violet-600' : 'bg-slate-300'
+                      }`}>
+                        <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform shadow-2xs ${
+                          batchAutoCheckSubfolders ? 'translate-x-4.5' : 'translate-x-0.5'
+                        }`} />
                       </span>
-                    )}
+                      <span className={`text-[10px] font-black ${batchAutoCheckSubfolders ? 'text-violet-700' : 'text-slate-400'}`}>
+                        {batchAutoCheckSubfolders ? 'ON' : 'OFF'}
+                      </span>
+                    </button>
                   </div>
 
+                  <p className="text-[10px] font-bold text-slate-400 leading-tight">
+                    {batchAutoCheckSubfolders
+                      ? 'ON: 상위 폴더를 체크하면 모든 하위 폴더가 자동으로 함께 선택됩니다.'
+                      : 'OFF: 클릭한 폴더 본인만 개별 선택·해제됩니다.'}
+                  </p>
+
                   {/* 학년 탭 버튼 */}
-                  <div className="flex items-center gap-1 overflow-x-auto pb-1 scrollbar-none">
+                  <div className="flex items-center gap-1 overflow-x-auto pb-0.5 scrollbar-none">
                     {['중1', '중2', '중3', '고1', '고2', '고3'].map(g => (
                       <button
                         key={g}
                         type="button"
                         onClick={() => {
                           setBatchLibraryGrade(g);
-                          fetchBatchLibraryTree(g, true);
+                          fetchBatchLibraryTree(g);
                         }}
                         className={`px-3 py-1.5 rounded-xl text-xs font-black transition-all shrink-0 cursor-pointer ${
                           batchLibraryGrade === g
@@ -1717,6 +1847,28 @@ export default function StudentManagerMain({
                         {g}
                       </button>
                     ))}
+                  </div>
+
+                  {/* 선택된 폴더 개수 및 초기화 바 */}
+                  <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-100">
+                    <span className={`text-[11px] font-black px-2.5 py-0.5 rounded-lg border ${
+                      targetBatchFolderIds.length > 0
+                        ? 'bg-violet-100/80 text-violet-800 border-violet-200'
+                        : 'bg-slate-100 text-slate-500 border-slate-200'
+                    }`}>
+                      선택된 폴더: <strong>{targetBatchFolderIds.length}개</strong>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedBatchFolderIds(new Set());
+                        setPrimaryBatchFolder(null);
+                      }}
+                      disabled={targetBatchFolderIds.length === 0}
+                      className="text-[11px] font-bold text-slate-500 hover:text-slate-800 bg-white px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50 transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      선택 초기화
+                    </button>
                   </div>
                 </div>
 
@@ -1749,24 +1901,34 @@ export default function StudentManagerMain({
                       </span>
                       <div className="text-xs font-bold text-slate-600 mt-1 flex items-center gap-1.5 flex-wrap">
                         <span className="text-slate-400 shrink-0">대상 폴더:</span>
-                        {selectedBatchFolder ? (
+                        {targetBatchFolderIds.length > 0 ? (
                           <span className="px-2 py-0.5 rounded-lg bg-violet-100 text-violet-800 font-black border border-violet-200 flex items-center gap-1 truncate max-w-xs sm:max-w-md">
                             <Folder size={12} className="text-violet-600 shrink-0" />
                             <span className="truncate">
-                              {getFolderPath(selectedBatchFolder.drive_id, batchTreeRoots)?.join(' > ') || selectedBatchFolder.name}
+                              {primaryBatchFolder
+                                ? (getFolderPath(primaryBatchFolder.drive_id, batchTreeRoots)?.join(' > ') || primaryBatchFolder.name)
+                                : `${targetBatchFolderIds.length}개 폴더 선택됨`}
+                              {targetBatchFolderIds.length > 1 && primaryBatchFolder
+                                ? ` 외 ${targetBatchFolderIds.length - 1}개 (총 ${targetBatchFolderIds.length}개)`
+                                : ''}
                             </span>
                           </span>
                         ) : (
-                          <span className="text-amber-600 font-bold">왼쪽에서 폴더를 선택해주세요</span>
+                          <span className="text-amber-600 font-bold">왼쪽에서 폴더를 체크해주세요</span>
                         )}
                       </div>
                     </div>
 
-                    {selectedBatchFolder && (
-                      <div className="flex items-center gap-1.5 text-[11px] font-bold shrink-0">
+                    {targetBatchFolderIds.length > 0 && (
+                      <div className="flex items-center gap-1.5 text-[11px] font-bold shrink-0 flex-wrap">
                         <span className="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200">
-                          기존 보유 <strong>{getFolderStudentCount(selectedBatchFolder.drive_id)}</strong>명
+                          전체 보유 <strong>{batchFullOwnedCountInFilter}</strong>명
                         </span>
+                        {batchPartialOwnedCountInFilter > 0 && (
+                          <span className="px-2 py-0.5 rounded-md bg-amber-50 text-amber-700 border border-amber-200">
+                            일부 보유 <strong>{batchPartialOwnedCountInFilter}</strong>명
+                          </span>
+                        )}
                         <span className="px-2 py-0.5 rounded-md bg-violet-50 text-violet-700 border border-violet-200">
                           신규 대기 <strong>{newlyGrantedStudents.length}</strong>명
                         </span>
@@ -1808,9 +1970,9 @@ export default function StudentManagerMain({
                       <button
                         type="button"
                         onClick={handleGrantAllUnassigned}
-                        disabled={!selectedBatchFolder || unassignedStudentsInFilter.length === 0}
+                        disabled={targetBatchFolderIds.length === 0 || unassignedStudentsInFilter.length === 0}
                         className="px-2.5 py-1 bg-violet-100 hover:bg-violet-200 text-violet-900 border border-violet-200 rounded-xl text-xs font-black transition-all shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shadow-2xs"
-                        title="현재 필터된 학생 중 권한이 없는 학생 모두에게 부여 대기 체크"
+                        title="현재 필터된 학생 중 선택 폴더가 전부 열리지 않은 학생 모두에게 부여 대기 체크"
                       >
                         + 미보유자 전체 부여 ({unassignedStudentsInFilter.length})
                       </button>
@@ -1829,10 +1991,10 @@ export default function StudentManagerMain({
 
                 {/* 학생 카드 목록 (2열 그리드 스크롤) */}
                 <div className="flex-1 overflow-y-auto p-3 sm:p-4 bg-slate-50/30">
-                  {!selectedBatchFolder ? (
+                  {targetBatchFolderIds.length === 0 ? (
                     <div className="py-24 flex flex-col items-center justify-center gap-2 text-slate-400">
                       <FolderOpen size={36} className="text-slate-300 stroke-1" />
-                      <span className="text-xs font-bold">왼쪽에서 대상 라이브러리 폴더를 먼저 선택해주세요.</span>
+                      <span className="text-xs font-bold">왼쪽에서 대상 라이브러리 폴더를 체크해주세요.</span>
                     </div>
                   ) : batchFilteredStudents.length === 0 ? (
                     <div className="py-20 text-center text-xs font-bold text-slate-400">
@@ -1841,14 +2003,14 @@ export default function StudentManagerMain({
                   ) : (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                       {batchFilteredStudents.map(st => {
-                        const hasExisting = (st.unlocked_folders || []).includes(selectedBatchFolder.drive_id);
+                        const { ownedCount, total, missingCount, isFullOwned, isPartialOwned } = getStudentBatchOwnership(st);
                         const isPending = pendingBatchStudentIds.has(st.id);
 
                         return (
                           <div
                             key={st.id}
                             onClick={() => {
-                              if (hasExisting) return;
+                              if (isFullOwned) return;
                               setPendingBatchStudentIds(prev => {
                                 const next = new Set(prev);
                                 if (next.has(st.id)) next.delete(st.id);
@@ -1857,23 +2019,25 @@ export default function StudentManagerMain({
                               });
                             }}
                             className={`p-3 rounded-2xl border transition-all select-none ${
-                              hasExisting
+                              isFullOwned
                                 ? 'bg-emerald-50/70 border-emerald-200/80 text-emerald-950 cursor-default'
                                 : isPending
                                 ? 'bg-violet-50 border-2 border-violet-500 shadow-sm text-violet-950 cursor-pointer active:scale-[0.99]'
+                                : isPartialOwned
+                                ? 'bg-amber-50/40 border-amber-200/80 hover:border-violet-300 text-slate-700 hover:shadow-xs cursor-pointer active:scale-[0.99]'
                                 : 'bg-white border-slate-200/80 hover:border-violet-300 text-slate-700 hover:shadow-xs cursor-pointer active:scale-[0.99]'
                             }`}
                           >
                             <div className="flex items-center justify-between gap-2">
                               <div className="flex items-center gap-2 min-w-0">
                                 <div className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
-                                  hasExisting 
+                                  isFullOwned 
                                     ? 'bg-emerald-100 text-emerald-700' 
                                     : isPending 
                                     ? 'bg-violet-600 text-white' 
                                     : 'bg-slate-100 text-slate-400'
                                 }`}>
-                                  {hasExisting ? (
+                                  {isFullOwned ? (
                                     <CheckCircle2 size={16} />
                                   ) : isPending ? (
                                     <Check size={16} className="stroke-[3]" />
@@ -1895,13 +2059,18 @@ export default function StudentManagerMain({
                                   </div>
                                   <div className="text-[10px] text-slate-400 font-semibold truncate mt-0.5">
                                     현재 {(st.unlocked_folders || []).length}개 오픈됨
+                                    {isPartialOwned && (
+                                      <span className="text-amber-700 font-bold ml-1">
+                                        · 선택 중 {ownedCount}/{total} 보유
+                                      </span>
+                                    )}
                                   </div>
                                 </div>
                               </div>
 
                               {/* 상태 뱃지 */}
                               <div className="shrink-0 text-right">
-                                {hasExisting ? (
+                                {isFullOwned ? (
                                   <span className="inline-flex items-center gap-1 text-[11px] font-extrabold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
                                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
                                     권한 있음
@@ -1909,7 +2078,11 @@ export default function StudentManagerMain({
                                 ) : isPending ? (
                                   <span className="inline-flex items-center gap-1 text-[11px] font-extrabold px-2 py-0.5 rounded-full bg-violet-600 text-white shadow-xs animate-in zoom-in-95">
                                     <Sparkles size={11} />
-                                    권한 부여
+                                    +{missingCount}개 부여
+                                  </span>
+                                ) : isPartialOwned ? (
+                                  <span className="inline-flex items-center gap-1 text-[11px] font-extrabold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-200">
+                                    일부 {ownedCount}/{total}
                                   </span>
                                 ) : (
                                   <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-500 border border-slate-200">
@@ -1933,10 +2106,15 @@ export default function StudentManagerMain({
               <div className="flex items-center gap-2 text-xs">
                 <span className="font-black text-slate-700 shrink-0">변경 감지:</span>
                 {newlyGrantedStudents.length > 0 ? (
-                  <span className="px-3 py-1.5 rounded-xl bg-violet-100 text-violet-900 font-black border border-violet-200 flex items-center gap-1.5">
+                  <span className="px-3 py-1.5 rounded-xl bg-violet-100 text-violet-900 font-black border border-violet-200 flex items-center gap-1.5 flex-wrap">
                     <Sparkles size={14} className="text-violet-600" />
                     <span>
-                      신규 <strong>{newlyGrantedStudents.length}명</strong>에게 <strong>[{selectedBatchFolder?.name}]</strong> 권한 부여 대기 중
+                      신규 <strong>{newlyGrantedStudents.length}명</strong>에게{' '}
+                      <strong>
+                        [{primaryBatchFolder ? primaryBatchFolder.name : '선택 폴더'}
+                        {targetBatchFolderIds.length > 1 ? ` 외 ${targetBatchFolderIds.length - 1}개` : ''}]
+                      </strong>{' '}
+                      권한 부여 대기 중
                     </span>
                     <span className="text-[10px] text-violet-600 font-medium ml-1">
                       (기존 보유 및 미선택 학생 안전 보존)
@@ -1960,7 +2138,7 @@ export default function StudentManagerMain({
                 <button
                   type="button"
                   onClick={handleApplyBatchFolderPermissions}
-                  disabled={batchSaving || newlyGrantedStudents.length === 0 || !selectedBatchFolder}
+                  disabled={batchSaving || newlyGrantedStudents.length === 0 || targetBatchFolderIds.length === 0}
                   className="flex-1 sm:flex-none px-5 py-2.5 rounded-2xl bg-gradient-to-r from-violet-600 to-fuchsia-600 hover:from-violet-500 hover:to-fuchsia-500 text-white font-black text-xs transition-all shadow-md shadow-violet-200 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-2 cursor-pointer active:scale-98"
                 >
                   {batchSaving ? (
