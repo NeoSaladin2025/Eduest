@@ -10,6 +10,7 @@ import {
   ChevronRight,
   Clock,
   Eye,
+  EyeOff,
   FileText,
   Gem,
   HardDrive,
@@ -56,6 +57,62 @@ import WorksheetManagementTab from './WorksheetManagementTab';
 
 const GRADES = ['전체', '중1', '중2', '중3', '고1', '고2', '고3'];
 const MIN_ATTEMPTS_FOR_MASTER = 3;
+const HOVER_PREVIEW_STORAGE_KEY = 'eduest_textbook_hover_preview_v1';
+const HOVER_PREVIEW_TTL_MS = 24 * 60 * 60 * 1000; // 24시간
+const HOVER_PREVIEW_DELAY_MS = 500; // 0.5초 디바운스
+
+interface HoverAnchorRect {
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+  width: number;
+  height: number;
+}
+
+function getHoverPopupStyle(rect: HoverAnchorRect): React.CSSProperties {
+  if (typeof window === 'undefined') return {};
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const margin = 12;
+  const gap = 14;
+  const maxW = Math.min(500, vw - margin * 2);
+  const maxH = Math.min(560, Math.floor(vh * 0.72));
+
+  const spaceRight = vw - rect.right - margin;
+  const spaceLeft = rect.left - margin;
+
+  // 1순위: 타일 좌/우에 나란히 배치 (해당 타일을 절대 가리지 않음)
+  if (spaceRight >= 340 && (spaceRight >= spaceLeft || spaceRight >= maxW)) {
+    const width = Math.min(maxW, spaceRight - gap);
+    const top = Math.max(margin, Math.min(rect.top - 20, vh - maxH - margin));
+    return { left: rect.right + gap, top, width, maxHeight: maxH };
+  }
+  if (spaceLeft >= 340) {
+    const width = Math.min(maxW, spaceLeft - gap);
+    const top = Math.max(margin, Math.min(rect.top - 20, vh - maxH - margin));
+    return { left: rect.left - gap - width, top, width, maxHeight: maxH };
+  }
+
+  // 2순위: 좁은 화면일 때 타일 위/아래에 비중첩 배치
+  const spaceBelow = vh - rect.bottom - margin;
+  const spaceAbove = rect.top - margin;
+  const left = Math.max(margin, Math.min(rect.left, vw - maxW - margin));
+  if (spaceBelow >= spaceAbove) {
+    return {
+      left,
+      top: rect.bottom + gap,
+      width: maxW,
+      maxHeight: Math.max(220, Math.min(maxH, spaceBelow - gap)),
+    };
+  }
+  return {
+    left,
+    bottom: vh - rect.top + gap,
+    width: maxW,
+    maxHeight: Math.max(220, Math.min(maxH, spaceAbove - gap)),
+  };
+}
 
 export interface ComputedItemMastery {
   item: PublishedTextbookItem;
@@ -236,13 +293,116 @@ export default function TextbookAnalyticsMain({
   const [tierFilter, setTierFilter] = useState<'all' | MasteryTier>('all');
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
 
-  // ── 5. 클릭형 문제(순수 이미지만)/해설 보기 & 최대화 상태 ──
+  // ── 5. 클릭형 문제(순수 이미지만)/해설 보기 & 최대화 & 호버 미리보기 상태 ──
   const [viewerMode, setViewerMode] = useState<'closed' | 'problem' | 'solution'>('closed');
   const [viewerContent, setViewerContent] = useState<string | null>(null);
   const [viewerLoading, setViewerLoading] = useState<boolean>(false);
   const [isViewerMaximized, setIsViewerMaximized] = useState<boolean>(false);
   const contentMemCacheRef = useRef<Map<string, string>>(new Map());
   const [loadingQuestionDetail, setLoadingQuestionDetail] = useState<boolean>(false);
+
+  const [hoverPreviewEnabled, setHoverPreviewEnabled] = useState<boolean>(false);
+  const [hoverPreview, setHoverPreview] = useState<{
+    item: PublishedTextbookItem;
+    tier?: MasteryTier;
+    anchorRect: HoverAnchorRect;
+  } | null>(null);
+  const [hoverImageLoading, setHoverImageLoading] = useState<boolean>(false);
+  const [hoverImageError, setHoverImageError] = useState<boolean>(false);
+  const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const loadedHoverImgIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const raw = localStorage.getItem(HOVER_PREVIEW_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (parsed?.enabled && typeof parsed?.expiresAt === 'number' && parsed.expiresAt > Date.now()) {
+        setHoverPreviewEnabled(true);
+      } else {
+        localStorage.removeItem(HOVER_PREVIEW_STORAGE_KEY);
+      }
+    } catch {
+      // ignore invalid cache
+    }
+  }, []);
+
+  const cancelHoverPreview = () => {
+    if (hoverTimerRef.current) {
+      clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+    setHoverPreview(null);
+  };
+
+  const toggleHoverPreview = () => {
+    setHoverPreviewEnabled((prev) => {
+      const next = !prev;
+      if (typeof window !== 'undefined') {
+        if (next) {
+          localStorage.setItem(
+            HOVER_PREVIEW_STORAGE_KEY,
+            JSON.stringify({ enabled: true, expiresAt: Date.now() + HOVER_PREVIEW_TTL_MS })
+          );
+        } else {
+          localStorage.removeItem(HOVER_PREVIEW_STORAGE_KEY);
+        }
+      }
+      if (!next) {
+        cancelHoverPreview();
+      }
+      return next;
+    });
+  };
+
+  const startHoverPreview = (
+    item: PublishedTextbookItem,
+    targetEl: HTMLElement,
+    tier?: MasteryTier
+  ) => {
+    if (!hoverPreviewEnabled) return;
+    if (typeof window !== 'undefined' && window.matchMedia && !window.matchMedia('(hover: hover)').matches) {
+      return;
+    }
+    const rect = targetEl.getBoundingClientRect();
+    const anchorRect: HoverAnchorRect = {
+      top: rect.top,
+      bottom: rect.bottom,
+      left: rect.left,
+      right: rect.right,
+      width: rect.width,
+      height: rect.height,
+    };
+
+    if (hoverTimerRef.current) {
+      clearTimeout(hoverTimerRef.current);
+    }
+    hoverTimerRef.current = setTimeout(() => {
+      hoverTimerRef.current = null;
+      const qImgId = item.question_image_drive_id;
+      setHoverImageError(false);
+      setHoverImageLoading(Boolean(qImgId && !loadedHoverImgIdsRef.current.has(qImgId)));
+      setHoverPreview({ item, tier, anchorRect });
+    }, HOVER_PREVIEW_DELAY_MS);
+  };
+
+  useEffect(() => {
+    if (!hoverPreview) return;
+    const handleDismiss = () => cancelHoverPreview();
+    window.addEventListener('scroll', handleDismiss, true);
+    window.addEventListener('resize', handleDismiss);
+    return () => {
+      window.removeEventListener('scroll', handleDismiss, true);
+      window.removeEventListener('resize', handleDismiss);
+    };
+  }, [hoverPreview]);
+
+  useEffect(() => {
+    return () => {
+      if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
+    };
+  }, []);
 
   // ── 6. 맞춤 학습지 장바구니 & 보물회수 / 할부 / 필터칩 / 출력 상태 ──
   const [worksheetCart, setWorksheetCart] = useState<PublishedTextbookItem[]>([]);
@@ -672,6 +832,10 @@ export default function TextbookAnalyticsMain({
     setViewerMode('closed');
     setViewerContent(null);
   }, [selectedUnitId]);
+
+  useEffect(() => {
+    cancelHoverPreview();
+  }, [activeWorkspaceTab, selectedStudentId, selectedBookId, selectedUnitId]);
 
   // ── 클릭한 문항의 상세 이력(recent_events)만 1건(~1KB) 지연 로드 ──
   useEffect(() => {
@@ -1501,8 +1665,22 @@ export default function TextbookAnalyticsMain({
                         )}
                       </div>
 
-                      {/* 5색 필터 칩 */}
-                      <div className="flex items-center gap-1 flex-wrap">
+                      {/* 5색 필터 칩 + 문제 이미지 호버 미리보기 토글 */}
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={toggleHoverPreview}
+                          className={`px-2.5 py-1 rounded-xl text-[11px] font-black cursor-pointer transition-all flex items-center gap-1 border ${
+                            hoverPreviewEnabled
+                              ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                              : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                          }`}
+                          title="ON 시 문항 번호/타일에 마우스를 0.5초 올리면 문제 이미지를 크게 미리보기합니다 (24시간 유지)"
+                        >
+                          {hoverPreviewEnabled ? <Eye size={12} /> : <EyeOff size={12} />}
+                          <span>{hoverPreviewEnabled ? '미리보기 ON (24h)' : '미리보기 OFF'}</span>
+                        </button>
+                        <span className="h-4 w-px bg-slate-200 mx-0.5 hidden sm:inline-block" />
                         {[
                           { id: 'all' as const, label: `전체 ${unitStatsSummary.total}` },
                           { id: 'weak' as const, label: `🔴 취약 ${unitStatsSummary.counts.weak}` },
@@ -1538,7 +1716,10 @@ export default function TextbookAnalyticsMain({
                         해당 조건에 맞는 문항이 없습니다.
                       </div>
                     ) : (
-                      <div className="grid grid-cols-3 sm:grid-cols-5 md:grid-cols-7 lg:grid-cols-8 gap-2.5 max-h-[340px] overflow-y-auto pr-1 scrollbar-thin">
+                      <div
+                        onScroll={cancelHoverPreview}
+                        className="grid grid-cols-3 sm:grid-cols-5 md:grid-cols-7 lg:grid-cols-8 gap-2.5 max-h-[340px] overflow-y-auto pr-1 scrollbar-thin"
+                      >
                         {filteredGridEntries.map((entry) => {
                           const isSelected = selectedEntry?.item.id === entry.item.id;
                           const inCart = cartIdSet.has(entry.item.id);
@@ -1554,6 +1735,10 @@ export default function TextbookAnalyticsMain({
                                 setViewerMode('closed');
                                 setViewerContent(null);
                               }}
+                              onMouseEnter={(e) =>
+                                startHoverPreview(entry.item, e.currentTarget, entry.tier)
+                              }
+                              onMouseLeave={cancelHoverPreview}
                               className={`relative rounded-2xl border p-2.5 cursor-pointer transition-all flex flex-col justify-between min-h-[82px] select-none ${getTierTileClasses(
                                 entry.tier,
                                 isSelected
@@ -1798,46 +1983,76 @@ export default function TextbookAnalyticsMain({
 
                     {/* ── 하단 우측: 맞춤 학습지 생성 · 보물회수 · 필터칩 · 출력 (5 / 12) ── */}
                     <div className="lg:col-span-5 bg-white rounded-3xl border-2 border-indigo-200 p-5 shadow-xs space-y-4">
-                      <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                      <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
                         <h3 className="font-black text-slate-800 text-sm flex items-center gap-1.5">
                           <FileText size={16} className="text-indigo-600" />
                           <span>맞춤 학습지 제작 &amp; 온라인 배포 ({worksheetCart.length}문항)</span>
                         </h3>
-                        {worksheetCart.length > 0 && (
+                        <div className="flex items-center gap-2">
                           <button
                             type="button"
-                            onClick={() => setWorksheetCart([])}
-                            className="text-[11px] font-bold text-rose-500 hover:underline cursor-pointer"
+                            onClick={toggleHoverPreview}
+                            className={`px-2 py-1 rounded-lg text-[10px] font-black cursor-pointer transition-colors flex items-center gap-1 border ${
+                              hoverPreviewEnabled
+                                ? 'bg-indigo-600 text-white border-indigo-600'
+                                : 'bg-slate-100 text-slate-500 border-slate-200 hover:bg-slate-200'
+                            }`}
+                            title="장바구니/바둑판 문제 호버 미리보기 토글 (24시간 유지)"
                           >
-                            전체 비우기
+                            {hoverPreviewEnabled ? <Eye size={11} /> : <EyeOff size={11} />}
+                            <span>{hoverPreviewEnabled ? '미리보기 ON' : '미리보기 OFF'}</span>
                           </button>
-                        )}
+                          {worksheetCart.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                cancelHoverPreview();
+                                setWorksheetCart([]);
+                              }}
+                              className="text-[11px] font-bold text-rose-500 hover:underline cursor-pointer"
+                            >
+                              전체 비우기
+                            </button>
+                          )}
+                        </div>
                       </div>
 
                       {/* 장바구니 문항 칩 */}
-                      <div className="max-h-[110px] overflow-y-auto flex flex-wrap gap-1.5 bg-slate-50 border border-slate-200 rounded-2xl p-2.5">
+                      <div
+                        onScroll={cancelHoverPreview}
+                        className="max-h-[110px] overflow-y-auto flex flex-wrap gap-1.5 bg-slate-50 border border-slate-200 rounded-2xl p-2.5"
+                      >
                         {worksheetCart.length === 0 ? (
                           <span className="text-[11px] text-slate-400 py-2 px-1">
                             바둑판 각 칸의 <strong>[+]</strong> 버튼이나 좌측 <strong>[등급별 담기]</strong>로 학습지 문항을 담아주세요.
                           </span>
                         ) : (
-                          worksheetCart.map((it) => (
-                            <span
-                              key={it.id}
-                              className="inline-flex items-center gap-1 bg-white border border-indigo-200 text-indigo-800 text-[11px] font-black px-2 py-1 rounded-lg shadow-2xs"
-                            >
-                              <span>
-                                {it.question_number ? `${it.question_number}번` : it.name}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => toggleCartItem(it)}
-                                className="text-slate-400 hover:text-rose-500 cursor-pointer"
+                          worksheetCart.map((it) => {
+                            const stat = ledgerRecords[it.drive_id] || null;
+                            const chipTier = classifyItemMastery(it, stat).tier;
+                            return (
+                              <span
+                                key={it.id}
+                                onMouseEnter={(e) => startHoverPreview(it, e.currentTarget, chipTier)}
+                                onMouseLeave={cancelHoverPreview}
+                                className="inline-flex items-center gap-1 bg-white border border-indigo-200 text-indigo-800 text-[11px] font-black px-2 py-1 rounded-lg shadow-2xs cursor-default hover:border-indigo-400"
                               >
-                                ✕
-                              </button>
-                            </span>
-                          ))
+                                <span>
+                                  {it.question_number ? `${it.question_number}번` : it.name}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    cancelHoverPreview();
+                                    toggleCartItem(it);
+                                  }}
+                                  className="text-slate-400 hover:text-rose-500 cursor-pointer"
+                                >
+                                  ✕
+                                </button>
+                              </span>
+                            );
+                          })
                         )}
                       </div>
 
@@ -2121,6 +2336,91 @@ export default function TextbookAnalyticsMain({
           exam={printModalExam}
           students={students}
         />
+      )}
+
+      {/* ── 👁️ 호버 문제 이미지 대형 플로팅 팝업 (타일 비중첩 + pointer-events-none) ── */}
+      {hoverPreviewEnabled && hoverPreview && (
+        <div
+          style={getHoverPopupStyle(hoverPreview.anchorRect)}
+          className="fixed z-[80] pointer-events-none bg-white rounded-3xl border-2 border-indigo-300 shadow-2xl overflow-hidden flex flex-col animate-in fade-in zoom-in-95 duration-150"
+        >
+          <div className="px-4 py-2.5 bg-slate-900 text-white flex items-center justify-between gap-2 shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <Eye size={14} className="text-indigo-400 shrink-0" />
+              <span className="text-xs font-black truncate">
+                {hoverPreview.item.question_number
+                  ? `${hoverPreview.item.question_number}번`
+                  : hoverPreview.item.name.replace(/\.html?$/i, '')}
+              </span>
+              {hoverPreview.tier && (
+                <span
+                  className={`text-[10px] font-black px-2 py-0.5 rounded-full border shrink-0 ${
+                    getTierBadgeMeta(hoverPreview.tier).cls
+                  }`}
+                >
+                  {getTierBadgeMeta(hoverPreview.tier).label}
+                </span>
+              )}
+            </div>
+            {cartIdSet.has(hoverPreview.item.id) && (
+              <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-indigo-500 text-white shrink-0">
+                ✓ 장바구니 담김
+              </span>
+            )}
+          </div>
+
+          <div className="p-3 bg-white flex-1 overflow-hidden flex items-center justify-center min-h-[200px] relative">
+            {hoverPreview.item.question_image_drive_id ? (
+              hoverImageError ? (
+                <div className="py-10 px-4 text-center space-y-1.5">
+                  <p className="text-xs font-black text-rose-600">
+                    문제 이미지를 불러오지 못했습니다
+                  </p>
+                  <p className="text-[11px] font-bold text-slate-400">
+                    문항을 클릭한 뒤 [문제 보기] 버튼으로 확인해 주세요.
+                  </p>
+                </div>
+              ) : (
+                <>
+                  {hoverImageLoading && (
+                    <div className="absolute inset-0 bg-white/85 flex flex-col items-center justify-center gap-2 z-10">
+                      <Loader2 size={26} className="animate-spin text-indigo-600" />
+                      <span className="text-[11px] font-bold text-slate-500">
+                        문제 이미지 불러오는 중...
+                      </span>
+                    </div>
+                  )}
+                  <img
+                    src={`/api/drive/library/file?fileId=${encodeURIComponent(
+                      hoverPreview.item.question_image_drive_id
+                    )}&type=image&raw=true`}
+                    alt={hoverPreview.item.name}
+                    onLoad={() => {
+                      if (hoverPreview.item.question_image_drive_id) {
+                        loadedHoverImgIdsRef.current.add(hoverPreview.item.question_image_drive_id);
+                      }
+                      setHoverImageLoading(false);
+                    }}
+                    onError={() => {
+                      setHoverImageLoading(false);
+                      setHoverImageError(true);
+                    }}
+                    className="max-w-full max-h-[58vh] object-contain rounded-xl"
+                  />
+                </>
+              )
+            ) : (
+              <div className="py-10 px-4 text-center space-y-1.5">
+                <p className="text-xs font-black text-slate-700">
+                  등록된 문제 이미지가 없습니다 (업데이트 예정)
+                </p>
+                <p className="text-[11px] font-bold text-slate-400">
+                  클릭 후 [문제 보기] 또는 [해설 보기]로 확인해 주세요.
+                </p>
+              </div>
+            )}
+          </div>
+        </div>
       )}
     </div>
   );
