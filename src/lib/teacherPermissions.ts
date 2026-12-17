@@ -6,7 +6,6 @@ export type TeacherMenuId =
   | 'students'
   | 'studentview'
   | 'classes'
-  | 'reviewmgr'
   | 'textbookanalytics'
   | 'exammgr'
   | 'testdatamgr'
@@ -28,7 +27,6 @@ export const ALL_TEACHER_MENU_IDS: TeacherMenuId[] = [
   'students',
   'studentview',
   'classes',
-  'reviewmgr',
   'textbookanalytics',
   'exammgr',
   'testdatamgr',
@@ -103,11 +101,6 @@ export const MENU_PERMISSION_TREE: PermissionMenuTreeNode[] = [
         id: 'classes',
         label: '수업 & 출석 관리',
         desc: '수업 일정, 출결, 과제 배정',
-      },
-      {
-        id: 'reviewmgr',
-        label: '복습 & 과제 관리',
-        desc: '복습 현황 모니터링, 특별 복습지 배정',
       },
       {
         id: 'textbookanalytics',

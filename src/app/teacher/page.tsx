@@ -45,7 +45,6 @@ import TestDataManagerMain from './testdatamgr/main';
 import TextbookDataManagerMain from './textbookmgr/main';
 import TextbookPublishManagerMain from './textbookpubmgr/main';
 import TextbookAnalyticsMain from './textbookanalytics/main';
-import ReviewManagerMain from './reviewmgr/main';
 import MonitoringCenterMain from './monitoring/main';
 import LibraryDeepAnalysisMain from './deep-analysis/LibraryDeepAnalysisMain';
 import ScheduleManagerMain from './schedule/main';
@@ -303,12 +302,6 @@ export default function TeacherAdminPage() {
           label: '수업 & 출석 관리', 
           desc: '수업 일정, 출결, 과제 배정', 
           icon: <CalendarDays size={15} /> 
-        },
-        { 
-          id: 'reviewmgr', 
-          label: '복습 & 과제 관리', 
-          desc: '복습 현황 모니터링, 특별 복습지 배정', 
-          icon: <BookOpen size={15} /> 
         },
         {
           id: 'textbookanalytics',
@@ -762,13 +755,6 @@ export default function TeacherAdminPage() {
           {activeMenu === 'classes' && hasReadAccess(permissions.classes) && (
             <div className="w-full h-full bg-white overflow-hidden">
               <ClassManagerMain canEdit={hasWriteAccess(permissions.classes)} />
-            </div>
-          )}
-
-          {/* ✅ 복습관리 (학생별 복습 현황 모니터링 & 스페셜 테스트 제작/인증샷 확인) */}
-          {activeMenu === 'reviewmgr' && hasReadAccess(permissions.reviewmgr) && (
-            <div className="w-full h-full bg-slate-50 overflow-y-auto">
-              <ReviewManagerMain />
             </div>
           )}
 

@@ -44,7 +44,7 @@ export default function StudentViewManagerMain({ canEdit = true }: { canEdit?: b
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
-  const [previewActiveTab, setPreviewActiveTab] = useState<string>('review');
+  const [previewActiveTab, setPreviewActiveTab] = useState<string>('library');
 
   // 설정 불러오기
   useEffect(() => {
@@ -58,7 +58,7 @@ export default function StudentViewManagerMain({ canEdit = true }: { canEdit?: b
           // 프리뷰 기본 활성 탭 설정
           const activeKeys = Object.keys(data.config).filter(k => (data.config as any)[k]);
           if (activeKeys.length > 0) {
-            setPreviewActiveTab(activeKeys.includes('review') ? 'review' : activeKeys[0]);
+            setPreviewActiveTab(activeKeys.includes('library') ? 'library' : activeKeys[0]);
           }
         }
       } catch (err) {

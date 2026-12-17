@@ -121,7 +121,7 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
     extractNumber 
   } = useStudentData(resolvedParams.id);
 
-  const [mode, setMode] = useState<'test' | 'homework' | 'review' | 'library' | 'worksheet' | 'textbook' | 'video'>('review');
+  const [mode, setMode] = useState<'test' | 'homework' | 'review' | 'library' | 'worksheet' | 'textbook' | 'video'>('library');
   const [isTesting, setIsTesting] = useState(false);
   const [currentPath, setCurrentPath] = useState<any[]>([]);
   const [displayLibrary, setDisplayLibrary] = useState<any[]>([]);
@@ -323,18 +323,21 @@ export default function StudentPage({ params }: { params: Promise<{ id: string }
       .catch(err => console.error('Session guard config fetch error:', err));
   }, [student?.id]);
 
-  // 현재 모드가 관리자에 의해 비활성화된 경우, 남아있는 활성 메뉴 중 첫 번째로 자동 이동
+  // 현재 모드가 관리자에 의해 비활성화된 경우, 남아있는 활성 메뉴 중 첫 번째로 자동 이동 (Library 우선)
   useEffect(() => {
     const isTestActive = menuConfig.test || menuConfig.test2;
-    if (mode === 'test' && !isTestActive) {
-      const preferredOrder: ('review' | 'homework' | 'library' | 'video')[] = ['review', 'homework', 'library', 'video'];
-      const nextAvailable = preferredOrder.find(m => menuConfig[m]);
-      if (nextAvailable) {
-        setMode(nextAvailable);
-      }
-    } else if (mode !== 'test' && !menuConfig[mode]) {
-      const preferredOrder: ('review' | 'homework' | 'test' | 'library' | 'video')[] = ['review', 'homework', 'test', 'library', 'video'];
-      const nextAvailable = preferredOrder.find(m => m === 'test' ? isTestActive : menuConfig[m]);
+    const isCurrentActive = mode === 'test' ? isTestActive : menuConfig[mode];
+    if (!isCurrentActive) {
+      const preferredOrder: ('library' | 'test' | 'worksheet' | 'textbook' | 'homework' | 'review' | 'video')[] = [
+        'library',
+        'test',
+        'worksheet',
+        'textbook',
+        'homework',
+        'review',
+        'video',
+      ];
+      const nextAvailable = preferredOrder.find(m => (m === 'test' ? isTestActive : menuConfig[m]));
       if (nextAvailable) {
         setMode(nextAvailable);
       }

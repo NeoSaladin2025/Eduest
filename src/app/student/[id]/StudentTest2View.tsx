@@ -233,7 +233,7 @@ export default function StudentTest2View({
   isMonitoredRef.current = Boolean(isMonitored);
   // 모드: 목록('list') | 응시 중('taking') | 결과/채점 보기('result')
   const [viewMode, setViewMode] = useState<'list' | 'taking' | 'result'>('list');
-  const [listTab, setListTab] = useState<'single' | 'bundle' | 'special' | 'wrong' | 'treasure'>('single');
+  const [listTab, setListTab] = useState<'single' | 'bundle' | 'wrong' | 'treasure'>('single');
   const [loading, setLoading] = useState(true);
 
   // 🌟 [오라버니 기획] 2번 스샷 문항 필터 & 번호표 우측 슬라이드 드로어 상태
@@ -362,10 +362,7 @@ export default function StudentTest2View({
 
   const currentReviewData = reviewData || localReviewData;
 
-  // 스페셜, 보물회수, 단일, 오답 시험지 분류
-  const specialExams = useMemo(() => {
-    return examList.filter(e => e.is_special || (e.title && e.title.includes('[스페셜]')));
-  }, [examList]);
+  // 보물회수, 단일, 오답 시험지 분류 (레거시 스페셜 시험지는 비노출 처리)
 
   // 💎 [보물회수] 전용 시험지 목록
   const treasureExams = useMemo(() => {
@@ -2342,17 +2339,6 @@ export default function StudentTest2View({
                 {paperCategoryFilter !== 'worksheet' && (
                   <>
                     <button
-                      onClick={() => setListTab('special')}
-                      className={`flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-black transition-all ${
-                        listTab === 'special'
-                          ? 'bg-amber-500 text-slate-950 shadow-lg shadow-amber-500/30 font-extrabold'
-                          : 'text-slate-400 hover:text-white'
-                      }`}
-                    >
-                      <Sparkles size={16} className={listTab === 'special' ? 'text-slate-950 fill-slate-950' : 'text-amber-400'} />
-                      스페셜 시험지 ({specialExams.length})
-                    </button>
-                    <button
                       onClick={() => setListTab('bundle')}
                       className={`flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-black transition-all ${
                         listTab === 'bundle'
@@ -2392,108 +2378,6 @@ export default function StudentTest2View({
               </div>
             </div>
           </div>
-
-          {/* 🌟 탭: 스페셜 시험지 목록 */}
-          {listTab === 'special' && (
-            specialExams.length === 0 ? (
-              <div className="bg-white/5 border border-dashed border-amber-500/20 rounded-[40px] p-16 text-center space-y-4 max-w-xl mx-auto">
-                <div className="w-16 h-16 bg-amber-500/20 text-amber-400 rounded-3xl flex items-center justify-center mx-auto shadow-lg shadow-amber-500/10">
-                  <Sparkles size={32} />
-                </div>
-                <div className="space-y-1">
-                  <h3 className="text-xl font-black text-white">배정된 스페셜 시험지가 없습니다</h3>
-                  <p className="text-xs text-slate-500 font-bold">
-                    선생님이 복습 관리에서 나만을 위한 스페셜 시험지를 배정하면 이곳에 나타납니다!
-                  </p>
-                </div>
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-                {specialExams.map((exam: any) => {
-                  const isSubmitted = exam.is_submitted;
-                  return (
-                    <div
-                      key={exam.id}
-                      className="bg-gradient-to-b from-amber-500/10 to-transparent border border-amber-500/30 hover:border-amber-400 rounded-[32px] p-6 shadow-2xl backdrop-blur-3xl transition-all flex flex-col justify-between group relative overflow-hidden"
-                    >
-                      <div className="space-y-4">
-                        <div className="flex items-center justify-between">
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className="px-3 py-1 bg-amber-500/20 text-amber-300 border border-amber-500/40 text-[11px] font-black rounded-full flex items-center gap-1">
-                              <Sparkles size={11} /> 스페셜
-                            </span>
-                            {getExamLockdownActive(exam) ? (
-                              <span className="px-2.5 py-1 bg-rose-500/20 text-rose-300 border border-rose-500/30 text-[10px] font-black rounded-full flex items-center gap-1">
-                                <Lock size={11} /> 이탈잠금
-                              </span>
-                            ) : (
-                              <span className="px-2.5 py-1 bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[10px] font-black rounded-full flex items-center gap-1">
-                                <Unlock size={11} /> 자율응시
-                              </span>
-                            )}
-                            {getExamRequireProof(exam) && (
-                              <span className="px-2.5 py-1 bg-rose-500/20 text-rose-300 border border-rose-500/30 text-[10px] font-black rounded-full flex items-center gap-1">
-                                <Camera size={11} /> 사진인증
-                              </span>
-                            )}
-                          </div>
-                          {isSubmitted ? (
-                            <span className="flex items-center gap-1 text-xs font-bold text-emerald-400 bg-emerald-500/10 px-2.5 py-0.5 rounded-full border border-emerald-500/20">
-                              <CheckCircle2 size={13} />
-                              완료 ({exam.submission?.score}점)
-                            </span>
-                          ) : (
-                            <span className="flex items-center gap-1 text-xs font-bold text-amber-300 bg-amber-500/20 px-2.5 py-0.5 rounded-full border border-amber-500/30 animate-pulse">
-                              <Clock size={13} />
-                              응시 대기
-                            </span>
-                          )}
-                        </div>
-
-                        <div>
-                          <h3 className="text-2xl font-black text-white group-hover:text-amber-300 transition-colors line-clamp-2 leading-tight">
-                            {exam.title}
-                          </h3>
-                          <p className="text-xs text-slate-400 font-bold mt-2">
-                            총 {exam.question_count}문항 • {exam.duration_min > 0 ? `제한시간 ${exam.duration_min}분` : '제한시간 무제한'}
-                          </p>
-                        </div>
-
-                        {isSubmitted && exam.submission && (
-                          <div className="bg-white/5 rounded-2xl p-3 flex items-center justify-between border border-white/5 text-xs">
-                            <span className="text-slate-400 font-bold">채점 결과</span>
-                            <span className="text-amber-400 font-black text-sm">
-                              {exam.submission.correct_count} / {exam.submission.total_questions} 정답 ({exam.submission.score}점)
-                            </span>
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="pt-6 mt-6 border-t border-white/10">
-                        {isSubmitted ? (
-                          <button
-                            onClick={() => handleStartExam(exam.id)}
-                            className="w-full py-4 bg-white/10 hover:bg-white/20 text-white font-black text-xs rounded-2xl transition-all flex items-center justify-center gap-2 group-hover:scale-[1.02]"
-                          >
-                            <Eye size={16} />
-                            결과 및 인증샷 확인
-                          </button>
-                        ) : (
-                          <button
-                            onClick={() => handleStartExam(exam.id)}
-                            className="w-full py-4 bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs rounded-2xl transition-all shadow-xl shadow-amber-500/20 flex items-center justify-center gap-2 group-hover:scale-[1.02]"
-                          >
-                            <PlayCircle size={16} />
-                            스페셜 시험 시작하기
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )
-          )}
 
           {/* 탭 1: 단일 시험지 목록 */}
           {listTab === 'single' && (

@@ -64,7 +64,7 @@ async function deleteDriveFileSafely(fileId?: string) {
 
 export async function GET(req: NextRequest) {
   try {
-    const auth = await requireMenuPermission('reviewmgr', 'read');
+    const auth = await requireMenuPermission('exammgr', 'read');
     if (!auth.ok) return auth.response;
 
     const { searchParams } = new URL(req.url);
@@ -230,7 +230,7 @@ export async function DELETE(req: NextRequest) {
 
 async function handleMutation(req: NextRequest) {
   try {
-    const auth = await requireMenuPermission('reviewmgr', 'write');
+    const auth = await requireMenuPermission('exammgr', 'write');
     if (!auth.ok) return auth.response;
 
     const body = await req.json();

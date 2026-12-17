@@ -10,7 +10,6 @@ import {
   Edit3, 
   ArrowLeft, 
   Search, 
-  Play, 
   MoveRight, 
   Check, 
   X, 
@@ -19,20 +18,10 @@ import {
   Sparkles,
   BookOpen,
   GripVertical,
-  Layers,
-  Zap,
-  CheckCircle2,
-  XCircle,
-  Clock,
-  Trophy,
-  Flame,
-  Medal
+  Layers
 } from 'lucide-react';
 import { ReviewFolder, ReviewItem, StudentReviewData } from './types';
-import ReviewTestModal from './ReviewTestModal';
 import ReviewSolutionModal from './ReviewSolutionModal';
-import ReviewArcadeLeaderboard from './ReviewArcadeLeaderboard';
-import { parseQuestionFromHtmlClient } from '@/lib/clientQuestionParser';
 
 interface StudentReviewExplorerProps {
   studentId: string;
@@ -79,44 +68,21 @@ export default function StudentReviewExplorer({
 
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
-  // 복습 테스트 모달 상태
-  const [testModalState, setTestModalState] = useState<{
-    items: ReviewItem[];
-    title: string;
-    folderId?: string | null;
-  } | null>(null);
-
   // 해설 보기 모달 상태
   const [solutionModalState, setSolutionModalState] = useState<{
     items: ReviewItem[];
     initialIndex: number;
   } | null>(null);
 
-  // 🌟 오락실 하이스코어 전광판 모달 상태
-  const [leaderboardTargetItem, setLeaderboardTargetItem] = useState<ReviewItem | null>(null);
-
   const showToast = (msg: string) => {
     setToastMessage(msg);
     setTimeout(() => setToastMessage(null), 2500);
   };
 
-  // 문제 풀기(테스트) 모달 열기 핸들러
-  const handleStartTest = (itemsToTest: ReviewItem[], customTitle?: string, folderId?: string | null) => {
-    if (!itemsToTest || itemsToTest.length === 0) {
-      alert('풀어볼 문제가 없습니다.');
-      return;
-    }
-    setTestModalState({
-      items: itemsToTest,
-      title: customTitle || (itemsToTest.length === 1 ? itemsToTest[0].name : '복습 테스트'),
-      folderId: folderId ?? currentFolderId,
-    });
-  };
-
-  // 해설 보기 모달 열기 핸들러
+  // 해설 보기 모달 열기 핸들러 (원본 HTML 파일 출력)
   const handleOpenSolution = (itemsToView: ReviewItem[], initialIndex = 0) => {
     if (!itemsToView || itemsToView.length === 0) {
-      alert('해설을 볼 문제가 없습니다.');
+      alert('해설을 볼 문서가 없습니다.');
       return;
     }
     setSolutionModalState({
@@ -125,12 +91,12 @@ export default function StudentReviewExplorer({
     });
   };
 
-  // 🌟 DB에서 기존 문항 누락 데이터(answer, solutionUrl, 문항유형, 서술형, 소문항) 자동 보강 및 Supabase DB 저장
+  // 🌟 레거시 시험 문항 중 solutionUrl(원본 HTML ID)이 비어있는 항목만 자동 보강
   useEffect(() => {
-    const needsEnrichment = reviewData.items.some(
-      i => i.type === 'image' && (!i.answer || !i.solutionUrl || !i.question_type || i.is_descriptive === undefined)
+    const needsSolutionId = reviewData.items.some(
+      i => i.type === 'image' && !i.solutionUrl
     );
-    if (!needsEnrichment) return;
+    if (!needsSolutionId) return;
 
     fetch('/api/test2/exam')
       .then(res => res.json())
@@ -140,11 +106,9 @@ export default function StudentReviewExplorer({
 
         let hasChanged = false;
         const enrichedItems = reviewData.items.map(item => {
-          if (item.type !== 'image') return item;
-          if (item.answer && item.solutionUrl && item.question_type && item.is_descriptive !== undefined) return item;
+          if (item.type !== 'image' || item.solutionUrl) return item;
 
           let matchedQ: any = null;
-          // 1. fileId 패턴 매칭: exam_{examId}_q_{qId}
           const match = item.fileId.match(/exam_([^_]+)_q_([^_]+)/);
           if (match) {
             const [, examId, qId] = match;
@@ -154,7 +118,6 @@ export default function StudentReviewExplorer({
             }
           }
 
-          // 2. 이름 및 폴더 매칭 fallback
           if (!matchedQ) {
             for (const ex of exams) {
               if (item.folderName && (ex.title.includes(item.folderName) || item.folderName.includes(ex.title))) {
@@ -168,31 +131,12 @@ export default function StudentReviewExplorer({
             }
           }
 
-          if (matchedQ) {
+          const resolvedSolutionUrl = matchedQ?.solution_drive_id || matchedQ?.drive_id;
+          if (resolvedSolutionUrl) {
             hasChanged = true;
             return {
               ...item,
-              answer: String(matchedQ.answer ?? item.answer ?? '').trim(),
-              raw_answer: String(matchedQ.raw_answer ?? item.raw_answer ?? '').trim(),
-              solutionUrl: matchedQ.solution_drive_id || matchedQ.drive_id || item.solutionUrl,
-              problemUrl: matchedQ.image_url || item.problemUrl,
-              points: matchedQ.points || item.points || 4,
-              question_type: matchedQ.question_type || (matchedQ.is_descriptive ? 'DESCRIPTIVE' : (/^[1-5]$/.test(String(matchedQ.answer || '')) ? 'MULTIPLE' : 'SHORT')),
-              is_descriptive: Boolean(matchedQ.is_descriptive),
-              sub_questions: matchedQ.sub_questions && matchedQ.sub_questions.length > 0 ? matchedQ.sub_questions : item.sub_questions,
-            };
-          }
-
-          // fallback: 원본 매칭이 안 되어도 정답 패턴으로 서술형/소문항 감지
-          const ansText = item.answer || item.raw_answer || '';
-          const hasSubPattern = /\((?:1|2|가|나)\)|[①②]/.test(ansText);
-          const isProbablyDescriptive = item.is_descriptive || ansText.length > 25 || hasSubPattern;
-          if (item.question_type === undefined || item.is_descriptive === undefined) {
-            hasChanged = true;
-            return {
-              ...item,
-              question_type: (item.question_type || (isProbablyDescriptive ? 'DESCRIPTIVE' : (/^[1-5]$/.test(ansText) ? 'MULTIPLE' : 'SHORT'))) as any,
-              is_descriptive: Boolean(isProbablyDescriptive),
+              solutionUrl: resolvedSolutionUrl,
             };
           }
 
@@ -202,7 +146,6 @@ export default function StudentReviewExplorer({
         if (hasChanged) {
           const nextData = { ...reviewData, items: enrichedItems };
           onUpdateReviewData(nextData);
-          // DB에도 자동 동기화 저장
           fetch('/api/student/review', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -211,89 +154,6 @@ export default function StudentReviewExplorer({
         }
       })
       .catch(console.error);
-  }, [studentId, reviewData.items]);
-
-  // 🌟 [버그 수정] 라이브러리 HTML 문항(type === 'html') 누락 데이터(problemUrl, answer, question_type) 자동 보강 및 영구 저장
-  useEffect(() => {
-    const isRealUrl = (url?: string) =>
-      Boolean(url && (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('data:image/')));
-
-    const htmlItemsToEnrich = reviewData.items.filter(
-      item => (item.type === 'html' || item.name.toLowerCase().endsWith('.html')) &&
-              (!isRealUrl(item.problemUrl) || !item.answer || !item.question_type)
-    );
-
-    if (htmlItemsToEnrich.length === 0) return;
-
-    let isCancelled = false;
-
-    Promise.allSettled(
-      htmlItemsToEnrich.map(async (item) => {
-        const fileId = item.fileId || item.solutionUrl || item.problemUrl || item.id;
-        if (!fileId) return null;
-
-        try {
-          const res = await fetch(`/api/drive/library/file?fileId=${encodeURIComponent(fileId)}&type=html`);
-          const json = await res.json();
-          if (json.success && json.data) {
-            const parsed = parseQuestionFromHtmlClient(json.data, {
-              drive_id: fileId,
-              name: item.name,
-              question_image_drive_id: (item as any).question_image_drive_id,
-            });
-            return {
-              id: item.id,
-              parsed,
-            };
-          }
-        } catch (e) {
-          console.error(`[StudentReviewExplorer] Failed to enrich html item ${item.name}:`, e);
-        }
-        return null;
-      })
-    ).then((results) => {
-      if (isCancelled) return;
-
-      const enrichmentMap: Record<string, any> = {};
-      results.forEach(r => {
-        if (r.status === 'fulfilled' && r.value) {
-          enrichmentMap[r.value.id] = r.value.parsed;
-        }
-      });
-
-      if (Object.keys(enrichmentMap).length > 0) {
-        let hasUpdated = false;
-        const nextItems = reviewData.items.map(item => {
-          const parsed = enrichmentMap[item.id];
-          if (!parsed) return item;
-
-          hasUpdated = true;
-          return {
-            ...item,
-            problemUrl: parsed.imageUrl || item.problemUrl,
-            answer: parsed.answer || item.answer,
-            raw_answer: parsed.rawAnswer || item.raw_answer,
-            question_type: parsed.question_type || item.question_type,
-            is_descriptive: parsed.is_descriptive ?? item.is_descriptive,
-            sub_questions: parsed.sub_questions || item.sub_questions,
-          };
-        });
-
-        if (hasUpdated) {
-          const nextData = { ...reviewData, items: nextItems };
-          onUpdateReviewData(nextData);
-          fetch('/api/student/review', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ studentId, reviewData: nextData }),
-          }).catch(console.error);
-        }
-      }
-    });
-
-    return () => {
-      isCancelled = true;
-    };
   }, [studentId, reviewData.items]);
 
   // Toggle tree expand/collapse
@@ -860,24 +720,14 @@ export default function StudentReviewExplorer({
                 </button>
 
                 {currentFiles.length > 0 && (
-                  <>
-                    <button
-                      onClick={() => handleStartTest(currentFiles, currentFolder?.name || '폴더 전체')}
-                      className="flex items-center gap-2 px-4 py-2.5 bg-violet-600 hover:bg-violet-500 text-white rounded-2xl text-xs font-black transition-all shadow-md shadow-violet-600/30"
-                      title="이 폴더의 모든 문제를 묶어서 실전 타임어택 시험을 봅니다"
-                    >
-                      <Zap size={15} className="text-amber-300" />
-                      이 폴더 문제풀기 ({currentFiles.length}문항)
-                    </button>
-                    <button
-                      onClick={() => handleOpenSolution(currentFiles, 0)}
-                      className="flex items-center gap-2 px-4 py-2.5 bg-indigo-600/30 hover:bg-indigo-600 text-indigo-200 hover:text-white rounded-2xl text-xs font-black transition-all border border-indigo-500/30 shadow-md"
-                      title="이 폴더의 모든 문제 해설을 순차적으로 열람합니다"
-                    >
-                      <BookOpen size={15} />
-                      전체 해설보기
-                    </button>
-                  </>
+                  <button
+                    onClick={() => handleOpenSolution(currentFiles, 0)}
+                    className="flex items-center gap-2 px-4 py-2.5 bg-indigo-600/30 hover:bg-indigo-600 text-indigo-200 hover:text-white rounded-2xl text-xs font-black transition-all border border-indigo-500/30 shadow-md cursor-pointer"
+                    title="이 폴더의 모든 항목을 순차적으로 열람합니다"
+                  >
+                    <BookOpen size={15} />
+                    전체 해설보기 ({currentFiles.length}개)
+                  </button>
                 )}
               </div>
 
@@ -995,12 +845,13 @@ export default function StudentReviewExplorer({
                         draggable
                         onDragStart={(e) => handleDragStart(e, 'file', file.id, file.name, file.folderId)}
                         onDragEnd={handleDragEnd}
-                        className={`group bg-white/5 hover:bg-white/[0.09] border rounded-2xl p-4 transition-all shadow-lg flex flex-col justify-between space-y-3 select-none ${
+                        onClick={() => handleOpenSolution(filteredFiles, idx)}
+                        className={`group bg-white/5 hover:bg-white/[0.09] border rounded-2xl p-4 cursor-pointer transition-all shadow-lg flex flex-col justify-between space-y-3 select-none ${
                           isBeingDragged
                             ? 'opacity-40 border-dashed border-indigo-400'
                             : 'border-white/10 hover:border-indigo-500 hover:scale-[1.01]'
                         }`}
-                        title="다른 폴더로 드래그앤드롭하여 이동 가능"
+                        title="클릭하여 원본 해설 보기 | 다른 폴더로 드래그앤드롭하여 이동 가능"
                       >
                         <div className="flex items-center justify-between">
                           <div className="flex items-center gap-2.5">
@@ -1040,87 +891,12 @@ export default function StudentReviewExplorer({
                           </div>
                         </div>
 
-                        {/* 🌟 [사용자 요청] 소요시간 & BEST 기록 & 시간 단축 표시 */}
-                        {file.lastTestedAt && (
-                          <div className="space-y-1.5">
-                            {/* 소요시간 및 BEST 기록 칩 바 */}
-                            <div className="flex items-center justify-between text-[10px] font-mono font-bold px-2 py-1 rounded-lg bg-black/40 border border-white/5">
-                              {file.lastIsCorrect ? (
-                                <span className="text-slate-300 flex items-center gap-1">
-                                  <Clock size={11} className="text-violet-400" />
-                                  <span>기록: <strong className="text-white">{file.lastSpentSec ?? 0}초</strong></span>
-                                </span>
-                              ) : (
-                                <span className="text-slate-500 flex items-center gap-1 font-sans">
-                                  <Clock size={11} className="text-slate-600" />
-                                  <span>기록: <strong className="text-rose-400/80">오답 미반영</strong></span>
-                                </span>
-                              )}
-                              
-                              <div className="flex items-center gap-1.5">
-                                {file.bestSpentSec !== undefined && (
-                                  <span className="text-amber-300 flex items-center gap-0.5 bg-amber-500/15 px-1.5 py-0.2 rounded border border-amber-500/30">
-                                    <Trophy size={10} className="text-amber-400" />
-                                    <span>BEST: {file.bestSpentSec}초</span>
-                                  </span>
-                                )}
-                                
-                                {/* 🏆 오락실 TOP 3 전광판 열기 버튼 */}
-                                <button
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setLeaderboardTargetItem(file);
-                                  }}
-                                  className="text-[10px] text-amber-400 hover:text-amber-200 bg-amber-500/20 hover:bg-amber-500/30 px-1.5 py-0.5 rounded transition-all flex items-center gap-0.5 font-sans font-black"
-                                  title="오락실 하이스코어 TOP 3 전광판 보기"
-                                >
-                                  <Medal size={11} />
-                                  <span>TOP 3</span>
-                                </button>
-                              </div>
-                            </div>
-
-                            {/* 최근 정답 / 오답 및 시간 단축 뱃지 */}
-                            <div className="flex items-center justify-between text-[10px] font-bold py-1 px-2.5 rounded-xl bg-black/40 border border-white/5">
-                              {file.lastIsCorrect ? (
-                                <span className="text-emerald-400 flex items-center gap-1 font-black">
-                                  <CheckCircle2 size={12} /> 정답
-                                </span>
-                              ) : (
-                                <span className="text-rose-400 flex items-center gap-1 font-black">
-                                  <XCircle size={12} /> 오답
-                                </span>
-                              )}
-                              
-                              {/* 시간 단축 피드백 (정답일 때만 유효) */}
-                              {file.lastIsCorrect && file.timeRecords && file.timeRecords[0]?.diffFromPrev !== undefined && file.timeRecords[0].diffFromPrev < 0 ? (
-                                <span className="text-emerald-300 font-mono font-black animate-pulse flex items-center gap-0.5">
-                                  <Flame size={11} className="text-emerald-400" />
-                                  ⚡ {Math.abs(file.timeRecords[0].diffFromPrev)}초 단축!
-                                </span>
-                              ) : (
-                                <span className="text-slate-500 font-normal">
-                                  {file.lastUserAnswer ? `마킹: ${file.lastUserAnswer}` : ''}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                        )}
-
-                        {/* 🌟 [사용자 요청 2번 스샷 반영] 문제풀기 / 해설보기 2가지 버전 버튼 */}
-                        <div className="grid grid-cols-2 gap-1.5 pt-2 border-t border-white/10" onClick={(e) => e.stopPropagation()}>
-                          <button
-                            onClick={() => handleStartTest([file], file.name)}
-                            className="py-2 px-2 rounded-xl bg-violet-600/30 hover:bg-violet-600 text-violet-200 hover:text-white font-black text-xs transition-all flex items-center justify-center gap-1 border border-violet-500/30 shadow-xs"
-                            title="이 문제 퀵 테스트 (타이머 & OMR)"
-                          >
-                            <Zap size={13} className="text-amber-400 shrink-0" />
-                            <span>문제풀기</span>
-                          </button>
+                        {/* 해설보기 단일 버튼 (원본 HTML 출력) */}
+                        <div className="pt-2 border-t border-white/10" onClick={(e) => e.stopPropagation()}>
                           <button
                             onClick={() => handleOpenSolution(filteredFiles, idx)}
-                            className="py-2 px-2 rounded-xl bg-indigo-600/20 hover:bg-indigo-600 text-indigo-300 hover:text-white font-black text-xs transition-all flex items-center justify-center gap-1 border border-indigo-500/20 shadow-xs"
-                            title="상세 정답 및 해설 보기"
+                            className="w-full py-2 px-3 rounded-xl bg-indigo-600/25 hover:bg-indigo-600 text-indigo-200 hover:text-white font-black text-xs transition-all flex items-center justify-center gap-1.5 border border-indigo-500/30 shadow-xs cursor-pointer"
+                            title="원본 HTML 해설 보기"
                           >
                             <BookOpen size={13} className="shrink-0" />
                             <span>해설보기</span>
@@ -1312,20 +1088,6 @@ export default function StudentReviewExplorer({
         </div>
       )}
 
-      {/* ── 🌟 [사용자 요청] 복습 테스트 모달 (타임어택, OMR, 즉시 채점, DB 영구 저장) ── */}
-      {testModalState && (
-        <ReviewTestModal
-          studentId={studentId}
-          studentGrade={studentGrade}
-          items={testModalState.items}
-          title={testModalState.title}
-          folderId={testModalState.folderId}
-          reviewData={reviewData}
-          onUpdateReviewData={onUpdateReviewData}
-          onClose={() => setTestModalState(null)}
-        />
-      )}
-
       {/* ── 🌟 [사용자 요청] 복습 상세 해설 보기 모달 ── */}
       {solutionModalState && (
         <ReviewSolutionModal
@@ -1334,18 +1096,6 @@ export default function StudentReviewExplorer({
           onClose={() => setSolutionModalState(null)}
         />
       )}
-
-      {/* ── 🌟 [사용자 요청] 오락실 TOP 3 타임랩 전광판 모달 ── */}
-      {leaderboardTargetItem && (
-        <ReviewArcadeLeaderboard
-          item={leaderboardTargetItem}
-          onClose={() => setLeaderboardTargetItem(null)}
-          onStartTest={() => {
-            handleStartTest([leaderboardTargetItem], leaderboardTargetItem.name);
-          }}
-        />
-      )}
-
     </div>
   );
 }
