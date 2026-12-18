@@ -6,7 +6,7 @@ import { requireAnyMenuPermission } from "@/lib/teacherPermissionServer";
 
 const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
+  process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
 );
 
 let driveClient: any = null;
@@ -88,6 +88,43 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: false, error: "files 배열이 필요합니다." }, { status: 400 });
     }
 
+    // 미리 객관식화된 문항 보기 뱅크 일괄 조회 (요청당 1회 IN 쿼리)
+    const driveIds = Array.from(
+      new Set(
+        files
+          .map((f: { drive_id?: unknown }) => String(f?.drive_id || "").trim())
+          .filter(Boolean)
+      )
+    );
+    const choiceBankMap = new Map<
+      string,
+      { choices: string[]; answer: string; original_short_answer: string | null }
+    >();
+    if (driveIds.length > 0) {
+      const { data: bankRows, error: bankErr } = await supabase
+        .from("question_choice_bank")
+        .select("drive_id, choices, answer, original_short_answer")
+        .in("drive_id", driveIds);
+      if (bankErr) {
+        console.warn("question_choice_bank lookup warning:", bankErr.message);
+      } else if (Array.isArray(bankRows)) {
+        for (const row of bankRows) {
+          if (
+            row?.drive_id &&
+            Array.isArray(row.choices) &&
+            row.choices.length === 5 &&
+            /^[1-5]$/.test(String(row.answer || "").trim())
+          ) {
+            choiceBankMap.set(row.drive_id, {
+              choices: row.choices.map((c: unknown) => String(c ?? "")),
+              answer: String(row.answer).trim(),
+              original_short_answer: row.original_short_answer ? String(row.original_short_answer) : null,
+            });
+          }
+        }
+      }
+    }
+
     // 파일별 병렬 추출 (최대 5개씩 청크)
     const results = [];
     const CHUNK_SIZE = 5;
@@ -139,6 +176,9 @@ export async function POST(req: NextRequest) {
               }
             }
 
+            const bankEntry = choiceBankMap.get(file.drive_id);
+            const useBankChoices = Boolean(bankEntry && question_type !== "MULTIPLE");
+
             return {
               id: `q_${file.drive_id}`,
               drive_id: file.drive_id,
@@ -148,10 +188,12 @@ export async function POST(req: NextRequest) {
               display_name: file.display_name || null,
               image_url: finalImageUrl,
               raw_answer: rawAnswer,
-              answer: answer,
-              is_descriptive: !!is_descriptive,
-              question_type: question_type,
-              sub_questions: sub_questions,
+              answer: useBankChoices ? bankEntry!.answer : answer,
+              is_descriptive: useBankChoices ? false : !!is_descriptive,
+              question_type: useBankChoices ? "MULTIPLE" : question_type,
+              sub_questions: useBankChoices ? undefined : sub_questions,
+              choices: useBankChoices ? bankEntry!.choices : undefined,
+              original_short_answer: useBankChoices ? (bankEntry!.original_short_answer || answer) : undefined,
               solution_drive_id: file.drive_id,
               status: "success",
               debug_info: {
