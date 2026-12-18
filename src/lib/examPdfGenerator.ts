@@ -4,7 +4,7 @@ import { ExamPaper, ExamQuestion } from '@/app/api/test2/exam/route';
 import { parseExamRoundAndBaseTitle } from '@/app/teacher/exammgr/treasureTypes';
 import { renderMixedMathToHtml } from '@/components/ChoiceTextRenderer';
 import { CIRCLED_NUMBERS, getCircledSymbol } from '@/lib/choiceGenerator';
-import { extractSourceFileName } from '@/lib/clientQuestionParser';
+import { extractSourceFileName, formatQuestionOriginBadges } from '@/lib/clientQuestionParser';
 import html2canvas from 'html2canvas';
 import { jsPDF } from 'jspdf';
 
@@ -365,12 +365,13 @@ export async function downloadExamAsPdf(
           `;
         }
 
+        const escHtml = (s: string) =>
+          s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
         // B. 단일 문항 카드 렌더러 (테두리 없는 시험지 고유 클린 레이아웃)
         const renderQuestionItem = (q: ExamQuestion, globalNum: number) => {
           const points = q.points || (q.is_descriptive ? 5 : 4);
-          const formattedFolder = q.folder_name
-            ? (q.folder_name.startsWith('[') ? q.folder_name : `[${q.folder_name}]`)
-            : '';
+          const { bookLabel, unitLabel, folderLabel } = formatQuestionOriginBadges(q);
           const sourceFileName = extractSourceFileName(q);
           const hasInjectedChoices = Array.isArray(q.choices) && q.choices.length === 5;
           const maxChoiceLen = hasInjectedChoices ? Math.max(...q.choices!.map((c) => c.trim().length)) : 0;
@@ -402,8 +403,18 @@ export async function downloadExamAsPdf(
                   ${globalNum}.
                 </span>
                 ${
-                  showFolderInfo && formattedFolder
-                    ? `<span style="font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 4px; background: #eef2ff; color: #4338ca; border: 1px solid #c7d2fe;">${formattedFolder}</span>`
+                  showFolderInfo && bookLabel
+                    ? `<span style="font-size: 10px; font-weight: 800; padding: 1px 5px; border-radius: 4px; background: #f5f3ff; color: #6d28d9; border: 1px solid #ddd6fe;">${escHtml(bookLabel)}</span>`
+                    : ''
+                }
+                ${
+                  showFolderInfo && unitLabel
+                    ? `<span style="font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 4px; background: #f0f9ff; color: #0369a1; border: 1px solid #bae6fd;">${escHtml(unitLabel)}</span>`
+                    : ''
+                }
+                ${
+                  showFolderInfo && folderLabel
+                    ? `<span style="font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 4px; background: #eef2ff; color: #4338ca; border: 1px solid #c7d2fe;">${escHtml(folderLabel)}</span>`
                     : ''
                 }
                 ${

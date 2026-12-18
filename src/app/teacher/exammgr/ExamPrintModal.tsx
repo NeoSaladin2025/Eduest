@@ -32,7 +32,7 @@ import { parseExamRoundAndBaseTitle } from './treasureTypes';
 import { downloadExamAsPdf, type DuplexBindingMode } from '@/lib/examPdfGenerator';
 import ChoiceTextRenderer from '@/components/ChoiceTextRenderer';
 import { CIRCLED_NUMBERS, getCircledSymbol } from '@/lib/choiceGenerator';
-import { extractSourceFileName } from '@/lib/clientQuestionParser';
+import { extractSourceFileName, formatQuestionOriginBadges } from '@/lib/clientQuestionParser';
 
 interface Student {
   id: string;
@@ -2622,9 +2622,9 @@ export default function ExamPrintModal({ isOpen, onClose, exam, students }: Exam
                   onChange={e => handleToggleShowFolderInfo(e.target.checked)}
                   className="w-4 h-4 rounded-sm text-violet-600 accent-violet-600 bg-slate-800 border-slate-700 cursor-pointer"
                 />
-                <span className="flex items-center gap-1.5">
-                  <span>문항 출처(폴더 정보) 표시</span>
-                  <span className="text-[10px] text-violet-400 font-bold bg-violet-500/10 px-1 rounded">예: [5.1]</span>
+                <span className="flex items-center gap-1.5 flex-wrap">
+                  <span>문항 출처(교재·단원·폴더) 표시</span>
+                  <span className="text-[10px] text-violet-400 font-bold bg-violet-500/10 px-1 rounded">예: 교재·단원·[5.1]</span>
                 </span>
               </label>
 
@@ -3147,9 +3147,7 @@ export default function ExamPrintModal({ isOpen, onClose, exam, students }: Exam
                   {(() => {
                     const renderQuestionCard = (q: ExamQuestion, globalQuestionNumber: number) => {
                       const points = q.points || (q.is_descriptive ? 5 : 4);
-                      const formattedFolder = q.folder_name
-                        ? (q.folder_name.startsWith('[') ? q.folder_name : `[${q.folder_name}]`)
-                        : '';
+                      const { bookLabel, unitLabel, folderLabel } = formatQuestionOriginBadges(q);
                       const sourceFileName = extractSourceFileName(q);
                       const hasInjectedChoices = Array.isArray(q.choices) && q.choices.length === 5;
                       const maxChoiceLen = hasInjectedChoices ? Math.max(...q.choices!.map((c) => c.trim().length)) : 0;
@@ -3166,14 +3164,24 @@ export default function ExamPrintModal({ isOpen, onClose, exam, students }: Exam
                           key={q.id}
                           className="print-avoid-break flex flex-col justify-start h-full min-h-0 overflow-hidden relative p-2 rounded-lg border border-transparent hover:border-slate-200 transition-colors"
                         >
-                          {/* 문항 번호 및 출처(폴더) & 배점 헤더 */}
+                          {/* 문항 번호 및 출처(교재·단원·폴더) & 배점 헤더 */}
                           <div className="flex items-baseline gap-1.5 mb-1.5 shrink-0 flex-wrap">
                             <span className="text-sm font-black text-slate-900">
                               {globalQuestionNumber}.
                             </span>
-                            {showFolderInfo && formattedFolder && (
+                            {showFolderInfo && bookLabel && (
+                              <span className="text-[10px] font-extrabold px-1.5 py-0.2 rounded bg-violet-50 text-violet-700 border border-violet-200 print:border-slate-300 print:bg-slate-100 print:text-slate-700">
+                                {bookLabel}
+                              </span>
+                            )}
+                            {showFolderInfo && unitLabel && (
+                              <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-sky-50 text-sky-700 border border-sky-200 print:border-slate-300 print:bg-slate-50 print:text-slate-600">
+                                {unitLabel}
+                              </span>
+                            )}
+                            {showFolderInfo && folderLabel && (
                               <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 print:border-slate-300 print:bg-slate-100 print:text-slate-600">
-                                {formattedFolder}
+                                {folderLabel}
                               </span>
                             )}
                             {showFolderInfo && showSourceFileName && sourceFileName && (

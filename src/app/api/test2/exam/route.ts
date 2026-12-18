@@ -41,6 +41,8 @@ export interface ExamQuestion {
   solution_drive_id: string;
   points?: number;
   folder_name?: string | null;
+  book_name?: string | null;
+  unit_path?: string | null;
   question_number?: number | null;
   display_name?: string | null;
   is_descriptive?: boolean;

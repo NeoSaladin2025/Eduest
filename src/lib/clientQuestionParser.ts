@@ -431,3 +431,46 @@ export function extractSourceFileName(
   // 확장자 제거 (대소문자 무관)
   return base.replace(/\.(?:html?|png|jpe?g|webp|gif|svg|pdf)$/i, '').trim();
 }
+
+export interface QuestionOriginBadges {
+  bookLabel: string;
+  unitLabel: string;
+  folderLabel: string;
+}
+
+/**
+ * 출력물·PDF 문항 헤더에 표시할 교재명 / 단원명 / 기존 폴더 배지를 정규화해 반환합니다.
+ * - book_name / unit_path가 있을 경우 unit_path 끝 단원명과 겹치는 folder_name 배지는 중복 제거합니다.
+ * - 교재 메타데이터가 없는 일반 시험 문항은 기존 `[folder_name]` 단일 배지를 유지합니다.
+ */
+export function formatQuestionOriginBadges(
+  q?: {
+    book_name?: string | null;
+    unit_path?: string | null;
+    folder_name?: string | null;
+  } | null
+): QuestionOriginBadges {
+  const bookLabel = (q?.book_name || '').trim();
+  const unitLabel = (q?.unit_path || '').trim();
+  const folderRaw = (q?.folder_name || '').trim();
+
+  let folderLabel = '';
+  if (folderRaw) {
+    const cleanFolder = folderRaw.replace(/^\[|\]$/g, '').trim();
+    const unitLastSegment = unitLabel
+      ? unitLabel
+          .split('>')
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .pop() || ''
+      : '';
+    const isRedundant =
+      Boolean(unitLabel) &&
+      (unitLastSegment === cleanFolder || unitLabel.includes(cleanFolder));
+    if (!isRedundant) {
+      folderLabel = folderRaw.startsWith('[') ? folderRaw : `[${folderRaw}]`;
+    }
+  }
+
+  return { bookLabel, unitLabel, folderLabel };
+}

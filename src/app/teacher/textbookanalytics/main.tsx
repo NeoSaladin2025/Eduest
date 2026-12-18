@@ -36,7 +36,7 @@ import {
   TextbookAssignment,
 } from '@/lib/textbookPublishTypes';
 import { TextbookUnit } from '@/lib/textbookTypes';
-import { getUnitShortDepthLabel } from '@/lib/textbookTreeUtils';
+import { findUnitPath, getUnitShortDepthLabel } from '@/lib/textbookTreeUtils';
 import {
   CachedStudentAnalyticsEntry,
   getAllCachedBookVersions,
@@ -548,6 +548,7 @@ export default function TextbookAnalyticsMain({
   // ── 6. 맞춤 학습지 장바구니 & 보물회수 / 할부 / 필터칩 / 출력 상태 ──
   const [worksheetCart, setWorksheetCart] = useState<PublishedTextbookItem[]>([]);
   const [worksheetTitle, setWorksheetTitle] = useState<string>('');
+  const [isWorksheetTitleEdited, setIsWorksheetTitleEdited] = useState<boolean>(false);
   const [worksheetChipIds, setWorksheetChipIds] = useState<string[]>([]);
   const treasureState = useTreasureConfigState({ defaultEnabled: false, defaultRounds: 3 });
   const {
@@ -798,6 +799,7 @@ export default function TextbookAnalyticsMain({
     const mySeq = ++syncSeqRef.current;
 
     setWorksheetCart([]);
+    setIsWorksheetTitleEdited(false);
     setViewerMode('closed');
     setViewerContent(null);
     setSelectedItemId(null);
@@ -943,6 +945,89 @@ export default function TextbookAnalyticsMain({
     return units[0] || null;
   }
 
+  function formatShortKoreanDate(date: Date = new Date()): string {
+    const mm = String(date.getMonth() + 1).padStart(2, '0');
+    const dd = String(date.getDate()).padStart(2, '0');
+    return `${mm}/${dd}`;
+  }
+
+  function resolveItemBookAndUnit(item: PublishedTextbookItem): { bookName: string; unitPath: string } {
+    for (const bk of studentBooks) {
+      const path = findUnitPath(bk.units || [], item.unit_id);
+      if (path.length > 0) {
+        return {
+          bookName: (item.source_book_name || bk.title || '').trim(),
+          unitPath: path
+            .slice(-2)
+            .map((u) => u.name.trim())
+            .filter(Boolean)
+            .join(' > '),
+        };
+      }
+    }
+    const fallbackBookName = (item.source_book_name || activeBook?.title || '').trim();
+    const fp = (item.folder_path || '').trim();
+    if (fp) {
+      const segs = fp
+        .split('>')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const unitPath = segs.slice(-2).join(' > ');
+      return { bookName: fallbackBookName, unitPath };
+    }
+    return {
+      bookName: fallbackBookName,
+      unitPath: (item.source_unit_name || item.folder_name || '').trim(),
+    };
+  }
+
+  function buildDefaultWorksheetTitle(options?: {
+    bookTitle?: string | null;
+    unitName?: string | null;
+    cartItems?: PublishedTextbookItem[];
+  }): string {
+    const stuPart = currentStudent?.name ? `[${currentStudent.name}] ` : '';
+    const datePart = `(${formatShortKoreanDate()})`;
+    const cartItems = options?.cartItems || [];
+
+    if (cartItems.length > 0) {
+      const resolved = cartItems.map((it) => resolveItemBookAndUnit(it));
+      const bookNames = Array.from(new Set(resolved.map((r) => r.bookName).filter(Boolean)));
+      const unitLabels = Array.from(
+        new Set(
+          resolved
+            .map((r) => {
+              const parts = r.unitPath.split('>').map((s) => s.trim()).filter(Boolean);
+              return parts[parts.length - 1] || r.unitPath;
+            })
+            .filter(Boolean)
+        )
+      );
+
+      const bookLabel =
+        bookNames.length === 0
+          ? ''
+          : bookNames.length === 1
+          ? bookNames[0]
+          : `${bookNames[0]} 외 ${bookNames.length - 1}권`;
+
+      const unitLabel =
+        unitLabels.length === 0
+          ? '맞춤'
+          : unitLabels.length === 1
+          ? unitLabels[0]
+          : `${unitLabels[0]} 외 ${unitLabels.length - 1}개 단원`;
+
+      const scope = bookLabel ? `${bookLabel} · ${unitLabel}` : unitLabel;
+      return `${stuPart}${scope} 보충 학습지 ${datePart}`.trim();
+    }
+
+    const bookLabel = (options?.bookTitle || activeBook?.title || '').trim();
+    const unitLabel = (options?.unitName || '').trim() || '맞춤';
+    const scope = bookLabel ? `${bookLabel} · ${unitLabel}` : unitLabel;
+    return `${stuPart}${scope} 보충 학습지 ${datePart}`.trim();
+  }
+
   useEffect(() => {
     if (!activeBook) {
       setSelectedUnitId(null);
@@ -954,10 +1039,22 @@ export default function TextbookAnalyticsMain({
     setViewerMode('closed');
     setViewerContent(null);
     setTierFilter('all');
+    setIsWorksheetTitleEdited(false);
     if (currentStudent && firstUnit) {
-      setWorksheetTitle(`[${currentStudent.name}] ${firstUnit.name} 보충 학습지`);
+      setWorksheetTitle(
+        buildDefaultWorksheetTitle({
+          bookTitle: activeBook.title,
+          unitName: firstUnit.name,
+        })
+      );
     }
   }, [activeBook?.id]);
+
+  // 장바구니 문항이 추가/변경되고 사용자가 제목을 직접 수정하지 않았다면 교재명+단원+날짜 자동 반영
+  useEffect(() => {
+    if (isWorksheetTitleEdited || worksheetCart.length === 0) return;
+    setWorksheetTitle(buildDefaultWorksheetTitle({ cartItems: worksheetCart }));
+  }, [worksheetCart, isWorksheetTitleEdited, currentStudent?.name, activeBook?.title]);
 
   // 현재 단원 문항 + 통합 원장 기반 5색 등급 산출
   const activeUnitMasteryList = useMemo<ComputedItemMastery[]>(() => {
@@ -1146,14 +1243,19 @@ export default function TextbookAnalyticsMain({
   };
 
   async function extractCartToExamQuestions(): Promise<ExamQuestion[]> {
-    const filesPayload = worksheetCart.map((item) => ({
-      drive_id: item.drive_id,
-      name: item.name,
-      question_image_drive_id: item.question_image_drive_id || null,
-      folder_name: item.folder_name || null,
-      question_number: item.question_number ?? null,
-      display_name: item.display_name || null,
-    }));
+    const filesPayload = worksheetCart.map((item) => {
+      const origin = resolveItemBookAndUnit(item);
+      return {
+        drive_id: item.drive_id,
+        name: item.name,
+        question_image_drive_id: item.question_image_drive_id || null,
+        folder_name: item.folder_name || null,
+        book_name: origin.bookName || null,
+        unit_path: origin.unitPath || null,
+        question_number: item.question_number ?? null,
+        display_name: item.display_name || null,
+      };
+    });
 
     const res = await fetch('/api/test2/extract-questions', {
       method: 'POST',
@@ -1175,6 +1277,8 @@ export default function TextbookAnalyticsMain({
       solution_drive_id: q.solution_drive_id || q.drive_id,
       points: data.questions.length > 0 ? Math.floor(1000 / data.questions.length) / 10 : 0,
       folder_name: q.folder_name || null,
+      book_name: q.book_name || null,
+      unit_path: q.unit_path || null,
       question_number: q.question_number ?? idx + 1,
       display_name: q.display_name || null,
       is_descriptive: Boolean(q.is_descriptive),
@@ -1200,7 +1304,7 @@ export default function TextbookAnalyticsMain({
       return;
     }
     const title =
-      worksheetTitle.trim() || `[${currentStudent?.name || '학생'}] 맞춤 보충 학습지`;
+      worksheetTitle.trim() || buildDefaultWorksheetTitle({ cartItems: worksheetCart });
 
     setBuildingWorksheet(true);
     try {
@@ -1237,7 +1341,7 @@ export default function TextbookAnalyticsMain({
       return;
     }
     const rawTitle =
-      worksheetTitle.trim() || `[${currentStudent?.name || '학생'}] 맞춤 보충 학습지`;
+      worksheetTitle.trim() || buildDefaultWorksheetTitle({ cartItems: worksheetCart });
     const strippedForBase = rawTitle.replace(/^\[학습지\]\s*/g, '').trim();
     const cleanBase = parseExamRoundAndBaseTitle(strippedForBase).cleanBaseTitle.trim();
     const finalTitle = treasureEnabled
@@ -1278,6 +1382,7 @@ export default function TextbookAnalyticsMain({
       const data = await res.json();
       if (data?.success) {
         setWorksheetCart([]);
+        setIsWorksheetTitleEdited(false);
         treasureState.resetInstallmentPerExamOverrides(0, 20);
         await syncStudentFromServer(selectedStudentId, lastEventAt, { keepSelectedBook: true });
         const totalRoundsDisplay = tCfg?.total_rounds || treasureRounds;
@@ -1329,8 +1434,13 @@ export default function TextbookAnalyticsMain({
               <div
                 onClick={() => {
                   setSelectedUnitId(u.id);
-                  if (currentStudent) {
-                    setWorksheetTitle(`[${currentStudent.name}] ${u.name} 보충 학습지`);
+                  if (currentStudent && !isWorksheetTitleEdited && worksheetCart.length === 0) {
+                    setWorksheetTitle(
+                      buildDefaultWorksheetTitle({
+                        bookTitle: activeBook?.title,
+                        unitName: u.name,
+                      })
+                    );
                   }
                 }}
                 className={`flex items-center justify-between gap-1.5 px-2.5 py-2 rounded-xl cursor-pointer transition-all text-xs ${
@@ -2157,6 +2267,7 @@ export default function TextbookAnalyticsMain({
                               onClick={() => {
                                 cancelHoverPreview();
                                 setWorksheetCart([]);
+                                setIsWorksheetTitleEdited(false);
                               }}
                               className="text-[11px] font-bold text-rose-500 hover:underline cursor-pointer"
                             >
@@ -2213,8 +2324,12 @@ export default function TextbookAnalyticsMain({
                         <input
                           type="text"
                           value={worksheetTitle}
-                          onChange={(e) => setWorksheetTitle(e.target.value)}
-                          placeholder="예: [김민준] 다항식의 연산 보충 학습지"
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setWorksheetTitle(val);
+                            setIsWorksheetTitleEdited(val.trim().length > 0);
+                          }}
+                          placeholder="예: [김민준] [공수1] rpm · 유형 익히기 보충 학습지 (12/18)"
                           className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-black text-slate-800 focus:outline-none focus:bg-white focus:border-indigo-600"
                         />
                       </div>
