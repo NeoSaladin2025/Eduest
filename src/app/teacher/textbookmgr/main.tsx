@@ -46,6 +46,11 @@ import {
   sortLibraryFiles,
   sortLibraryFolders,
 } from '@/lib/textbookTreeUtils';
+import {
+  AutoDraftDiffReport,
+  computeAutoDraftDiffReport,
+  findMatchingTextbooksForAutoSelection,
+} from '@/lib/textbookDiffUtils';
 
 const GRADES = ['중1', '중2', '중3', '고1', '고2', '고3'];
 
@@ -100,6 +105,7 @@ export default function TextbookDataManagerMain() {
   const [isAutoBookNameEdited, setIsAutoBookNameEdited] = useState<boolean>(false);
   const [autoUseRangeFilter, setAutoUseRangeFilter] = useState<boolean>(false);
   const [rightAutoView, setRightAutoView] = useState<'preview' | 'saved'>('preview');
+  const [upsertTargetBookId, setUpsertTargetBookId] = useState<string | null>(null);
 
   // 4. 교재 DB 상태
   const [textbooks, setTextbooks] = useState<Textbook[]>([]);
@@ -363,6 +369,34 @@ export default function TextbookDataManagerMain() {
     }
   }, [builderTrack, autoSelectedFolderIds.size]);
 
+  // 원천 폴더 선택과 일치하는 기존 교재 DB 자동 매칭 + Diff 분석
+  const matchedExistingBooks = useMemo(() => {
+    if (!autoAnalysis) return [];
+    return findMatchingTextbooksForAutoSelection(textbooks, autoAnalysis, selectedGrade);
+  }, [autoAnalysis, textbooks, selectedGrade]);
+
+  const resolvedUpsertTargetBook = useMemo(() => {
+    if (!autoAnalysis || upsertTargetBookId === '__NEW__') return null;
+    if (upsertTargetBookId) {
+      const explicit = textbooks.find((tb) => tb.id === upsertTargetBookId);
+      if (explicit) return explicit;
+    }
+    return matchedExistingBooks[0] || null;
+  }, [autoAnalysis, upsertTargetBookId, textbooks, matchedExistingBooks]);
+
+  const autoDiffReport = useMemo<AutoDraftDiffReport | null>(() => {
+    if (!autoAnalysis || !resolvedUpsertTargetBook) return null;
+    const targetItems = allItems.filter((i) => i.textbook_id === resolvedUpsertTargetBook.id);
+    return computeAutoDraftDiffReport(autoAnalysis, resolvedUpsertTargetBook, targetItems);
+  }, [autoAnalysis, resolvedUpsertTargetBook, allItems]);
+
+  // 폴더 선택이 비워지면 업서트 타깃 선택 초기화
+  useEffect(() => {
+    if (autoSelectedFolderIds.size === 0) {
+      setUpsertTargetBookId(null);
+    }
+  }, [autoSelectedFolderIds.size]);
+
   // ── 구간 추가/수정 ──
   const addNumberRange = () => {
     setNumberRanges((prev) => [...prev, { id: `range_${Date.now()}`, start: '', end: '' }]);
@@ -546,6 +580,51 @@ export default function TextbookDataManagerMain() {
       }
     } catch (e) {
       console.error('자동 생성 오류:', e);
+      alert('네트워크 오류가 발생했습니다.');
+    } finally {
+      setIsExtracting(false);
+    }
+  };
+
+  // ── 자동 모드: 기존 교재 DB 자동 비교 증분 업서트 ──
+  const handleAutoUpsertTextbook = async () => {
+    if (!autoAnalysis || !autoDiffReport) return;
+    if (autoDiffReport.newUnitCount === 0 && autoDiffReport.newItemCount === 0) {
+      alert('이미 모든 단원과 문항이 기존 교재 DB에 포함되어 있습니다.');
+      return;
+    }
+
+    setIsExtracting(true);
+    try {
+      const res = await fetch('/api/textbook/bank', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'upsert_textbook_from_tree',
+          textbookId: autoDiffReport.matchedBook.id,
+          sourceRootFolderId: autoAnalysis.rootFolderId,
+          sourceRootFolderName: autoAnalysis.rootFolderName,
+          units: autoAnalysis.units,
+        }),
+      });
+      const data = await res.json();
+      if (data.success && data.textbook) {
+        alert(
+          `✅ '${data.textbook.name}' 교재 DB에 추가 업서트가 완료되었습니다!\n` +
+            `• 신규 단원: +${data.addedUnitsCount}개 (기존 유지 ${data.matchedUnitsCount}개)\n` +
+            `• 신규 문항: +${data.addedItemCount}문항 (기존 중복 건너뜀 ${data.skippedExistingCount}문항 · 총 ${data.totalItemCount}문항)`
+        );
+        await fetchTextbookData(selectedGrade, data.textbook.id);
+        setRightAutoView('saved');
+        setAutoSelectedFolderIds(new Set());
+        setAutoExcludedFileIds(new Set());
+        setUpsertTargetBookId(null);
+        setIsAutoBookNameEdited(false);
+      } else {
+        alert(data.error || '교재 DB 업서트에 실패했습니다.');
+      }
+    } catch (e) {
+      console.error('자동 업서트 오류:', e);
       alert('네트워크 오류가 발생했습니다.');
     } finally {
       setIsExtracting(false);
@@ -1138,7 +1217,7 @@ export default function TextbookDataManagerMain() {
     );
   };
 
-  // ── 자동 생성 미리보기 재귀 렌더러 ──
+  // ── 자동 생성 미리보기 재귀 렌더러 (기존 DB 비교 배지 포함) ──
   const renderAutoDraftPreview = (draftUnits: AutoDraftUnit[]) => {
     return (
       <div className="space-y-2.5">
@@ -1146,12 +1225,17 @@ export default function TextbookDataManagerMain() {
           const badgeStyle = getDepthBadgeStyle(unit.depth);
           const shortLabel = getUnitShortDepthLabel(unit.depth);
           const hasChildren = unit.children.length > 0;
+          const unitDiff = autoDiffReport?.unitDiffByTempId.get(unit.tempId);
 
           return (
             <div
               key={unit.tempId}
               className={`rounded-2xl border bg-white overflow-hidden ${
-                unit.depth === 1
+                unitDiff?.status === 'new'
+                  ? 'border-emerald-300 bg-emerald-50/15 shadow-2xs'
+                  : unitDiff?.status === 'partial'
+                  ? 'border-indigo-300 bg-indigo-50/15 shadow-2xs'
+                  : unit.depth === 1
                   ? 'border-slate-200 shadow-2xs'
                   : unit.depth === 2
                   ? 'border-indigo-100 bg-indigo-50/20'
@@ -1164,11 +1248,38 @@ export default function TextbookDataManagerMain() {
                     {shortLabel} · {unit.code}
                   </span>
                   <span className="font-black text-slate-800 text-xs sm:text-sm truncate">{unit.name}</span>
+                  {unitDiff && (
+                    <span
+                      className={`text-[10px] font-black px-1.5 py-0.5 rounded border shrink-0 ${
+                        unitDiff.status === 'new'
+                          ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
+                          : unitDiff.status === 'partial'
+                          ? 'bg-indigo-100 text-indigo-800 border-indigo-200'
+                          : 'bg-slate-100 text-slate-500 border-slate-200'
+                      }`}
+                    >
+                      {unitDiff.status === 'new'
+                        ? 'NEW 단원'
+                        : unitDiff.status === 'partial'
+                        ? `+${unitDiff.newItemCount}문항 추가`
+                        : '기존 유지'}
+                    </span>
+                  )}
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
                   {unit.items.length > 0 && (
-                    <span className="text-[11px] font-black bg-emerald-50 text-emerald-700 border border-emerald-200 px-2 py-0.5 rounded-md">
-                      {unit.items.length}문항 자동 수록
+                    <span
+                      className={`text-[11px] font-black px-2 py-0.5 rounded-md border ${
+                        unitDiff
+                          ? unitDiff.newItemCount > 0
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                            : 'bg-slate-100 text-slate-500 border-slate-200'
+                          : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                      }`}
+                    >
+                      {unitDiff
+                        ? `신규 ${unitDiff.newItemCount} / 전체 ${unit.items.length}문항`
+                        : `${unit.items.length}문항 자동 수록`}
                     </span>
                   )}
                   {hasChildren && (
@@ -1181,19 +1292,29 @@ export default function TextbookDataManagerMain() {
 
               {unit.items.length > 0 && (
                 <div className="px-3.5 py-2 flex flex-wrap gap-1.5 bg-white">
-                  {unit.items.slice(0, 6).map((item, idx) => (
-                    <span
-                      key={`${item.drive_id}_${idx}`}
-                      className="text-[10px] font-bold bg-slate-100 text-slate-600 px-2 py-0.5 rounded-md border border-slate-200"
-                    >
-                      {item.question_number !== null && item.question_number !== undefined
-                        ? `${item.question_number}번`
-                        : item.name}
-                    </span>
-                  ))}
-                  {unit.items.length > 6 && (
+                  {unit.items.slice(0, 8).map((item, idx) => {
+                    const isNewItem = autoDiffReport ? autoDiffReport.newDriveIds.has(item.drive_id) : false;
+                    return (
+                      <span
+                        key={`${item.drive_id}_${idx}`}
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded-md border ${
+                          autoDiffReport
+                            ? isNewItem
+                              ? 'bg-emerald-100 text-emerald-800 border-emerald-300 font-black'
+                              : 'bg-slate-50 text-slate-400 border-slate-200'
+                            : 'bg-slate-100 text-slate-600 border-slate-200'
+                        }`}
+                      >
+                        {isNewItem ? '+ ' : ''}
+                        {item.question_number !== null && item.question_number !== undefined
+                          ? `${item.question_number}번`
+                          : item.name}
+                      </span>
+                    );
+                  })}
+                  {unit.items.length > 8 && (
                     <span className="text-[10px] font-black text-indigo-600 px-1.5 py-0.5">
-                      +{unit.items.length - 6}문항 더
+                      +{unit.items.length - 8}문항 더
                     </span>
                   )}
                 </div>
@@ -1577,35 +1698,82 @@ export default function TextbookDataManagerMain() {
           autoAnalysis ? (
             <div className="space-y-3">
               <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-                {/* 새 교재명 입력 + 매핑 깊이 요약 */}
+                {/* 대상 교재 DB 선택 / 새 교재명 입력 + 매핑 깊이 요약 */}
                 <div className="flex flex-col sm:flex-row sm:items-center gap-3 flex-1 min-w-0">
-                  <div className="flex items-center gap-2 bg-white border border-indigo-200 rounded-2xl px-3 py-1.5 shadow-2xs flex-1 max-w-md">
-                    <span className="text-[11px] font-black bg-indigo-600 text-white px-2 py-0.5 rounded-md shrink-0">
-                      새 교재 DB명
-                    </span>
-                    <input
-                      type="text"
-                      value={autoBookName}
-                      onChange={(e) => {
-                        setIsAutoBookNameEdited(true);
-                        setAutoBookName(e.target.value);
-                      }}
-                      placeholder="예: [공수1] RPM"
-                      className="w-full text-xs font-black text-slate-800 focus:outline-none bg-transparent"
-                    />
-                  </div>
+                  {textbooks.length > 0 && (
+                    <div className="flex items-center gap-2 bg-white border border-emerald-200 rounded-2xl px-3 py-1.5 shadow-2xs shrink-0">
+                      <span
+                        className={`text-[11px] font-black px-2 py-0.5 rounded-md shrink-0 ${
+                          autoDiffReport ? 'bg-emerald-600 text-white' : 'bg-slate-600 text-white'
+                        }`}
+                      >
+                        {autoDiffReport ? '기존 DB 자동 매칭' : '반영 대상'}
+                      </span>
+                      <select
+                        value={resolvedUpsertTargetBook ? resolvedUpsertTargetBook.id : '__NEW__'}
+                        onChange={(e) => setUpsertTargetBookId(e.target.value)}
+                        className="text-xs font-black text-slate-800 bg-transparent focus:outline-none cursor-pointer max-w-[190px]"
+                      >
+                        <option value="__NEW__">+ 새 교재 DB로 새로 생성</option>
+                        {matchedExistingBooks.map((b) => (
+                          <option key={`m_${b.id}`} value={b.id}>
+                            ★ 기존: {b.name} (일치)
+                          </option>
+                        ))}
+                        {textbooks
+                          .filter((b) => !matchedExistingBooks.some((m) => m.id === b.id))
+                          .map((b) => (
+                            <option key={b.id} value={b.id}>
+                              기존: {b.name}
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                  )}
 
-                  {/* 감지된 깊이 안내 배지 */}
+                  {!autoDiffReport && (
+                    <div className="flex items-center gap-2 bg-white border border-indigo-200 rounded-2xl px-3 py-1.5 shadow-2xs flex-1 max-w-md">
+                      <span className="text-[11px] font-black bg-indigo-600 text-white px-2 py-0.5 rounded-md shrink-0">
+                        새 교재 DB명
+                      </span>
+                      <input
+                        type="text"
+                        value={autoBookName}
+                        onChange={(e) => {
+                          setIsAutoBookNameEdited(true);
+                          setAutoBookName(e.target.value);
+                        }}
+                        placeholder="예: [공수1] RPM"
+                        className="w-full text-xs font-black text-slate-800 focus:outline-none bg-transparent"
+                      />
+                    </div>
+                  )}
+
+                  {/* 감지된 깊이 / 비교 안내 배지 */}
                   <div className="text-xs font-bold text-slate-600 bg-white border border-slate-200 rounded-2xl px-3 py-2 flex items-center gap-2">
-                    <CheckCircle2 size={14} className="text-emerald-600 shrink-0" />
+                    <CheckCircle2
+                      size={14}
+                      className={autoDiffReport ? 'text-indigo-600 shrink-0' : 'text-emerald-600 shrink-0'}
+                    />
                     <span>
-                      {autoAnalysis.detectedMaxDepth === 1 && '1겹 구조 → 대단원(1, 2, 3...) 자동 생성'}
-                      {autoAnalysis.detectedMaxDepth === 2 && '2겹 구조 → 대·중(1.1, 1.2...) 자동 생성'}
-                      {autoAnalysis.detectedMaxDepth === 3 && '3겹 구조 → 대·중·소(1.1.1...) 3중 구조 생성'}
-                      {autoAnalysis.detectedMaxDepth >= 4 &&
-                        (autoDeepPolicy === 'cap3'
-                          ? `${autoAnalysis.detectedMaxDepth}겹 감지 → 대·중·소(1.1.1)에 하위 문항 통합`
-                          : `${autoAnalysis.detectedMaxDepth}겹 감지 → 1.1.1.1 다단계 깊이 유지`)}
+                      {autoDiffReport ? (
+                        <>
+                          기존 <strong>{autoDiffReport.existingItemCount}문항</strong> 유지 ·{' '}
+                          <strong className="text-emerald-700">
+                            +{autoDiffReport.newUnitCount}단원 · +{autoDiffReport.newItemCount}문항 신규
+                          </strong>
+                        </>
+                      ) : (
+                        <>
+                          {autoAnalysis.detectedMaxDepth === 1 && '1겹 구조 → 대단원(1, 2, 3...) 자동 생성'}
+                          {autoAnalysis.detectedMaxDepth === 2 && '2겹 구조 → 대·중(1.1, 1.2...) 자동 생성'}
+                          {autoAnalysis.detectedMaxDepth === 3 && '3겹 구조 → 대·중·소(1.1.1...) 3중 구조 생성'}
+                          {autoAnalysis.detectedMaxDepth >= 4 &&
+                            (autoDeepPolicy === 'cap3'
+                              ? `${autoAnalysis.detectedMaxDepth}겹 감지 → 대·중·소(1.1.1)에 하위 문항 통합`
+                              : `${autoAnalysis.detectedMaxDepth}겹 감지 → 1.1.1.1 다단계 깊이 유지`)}
+                        </>
+                      )}
                     </span>
                   </div>
                 </div>
@@ -1625,25 +1793,57 @@ export default function TextbookDataManagerMain() {
                     번호 구간 필터 {autoUseRangeFilter ? 'ON' : 'OFF'}
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={handleAutoCreateTextbook}
-                    disabled={isExtracting || autoAnalysis.totalItemCount === 0}
-                    className="px-6 py-3 bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-700 hover:to-purple-700 disabled:opacity-40 text-white rounded-2xl text-xs font-black transition-all shadow-lg shadow-indigo-200 flex items-center gap-2 cursor-pointer disabled:cursor-not-allowed"
-                  >
-                    {isExtracting ? (
-                      <>
-                        <Loader2 size={15} className="animate-spin" />
-                        <span>새 교재 DB 생성 중...</span>
-                      </>
-                    ) : (
-                      <>
-                        <Wand2 size={15} />
-                        <span>목차 + {autoAnalysis.totalItemCount}문항 새 교재 DB 생성</span>
-                        <ArrowRight size={15} />
-                      </>
-                    )}
-                  </button>
+                  {autoDiffReport ? (
+                    <button
+                      type="button"
+                      onClick={handleAutoUpsertTextbook}
+                      disabled={
+                        isExtracting ||
+                        (autoDiffReport.newUnitCount === 0 && autoDiffReport.newItemCount === 0)
+                      }
+                      className="px-6 py-3 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 disabled:opacity-40 text-white rounded-2xl text-xs font-black transition-all shadow-lg shadow-emerald-200 flex items-center gap-2 cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      {isExtracting ? (
+                        <>
+                          <Loader2 size={15} className="animate-spin" />
+                          <span>증분 업서트 중...</span>
+                        </>
+                      ) : autoDiffReport.newUnitCount === 0 && autoDiffReport.newItemCount === 0 ? (
+                        <>
+                          <CheckCircle2 size={15} />
+                          <span>이미 최신 상태 (변경 없음)</span>
+                        </>
+                      ) : (
+                        <>
+                          <GitBranch size={15} />
+                          <span>
+                            기존 DB에 +{autoDiffReport.newUnitCount}단원 · +{autoDiffReport.newItemCount}문항 업서트
+                          </span>
+                          <ArrowRight size={15} />
+                        </>
+                      )}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={handleAutoCreateTextbook}
+                      disabled={isExtracting || autoAnalysis.totalItemCount === 0}
+                      className="px-6 py-3 bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-700 hover:to-purple-700 disabled:opacity-40 text-white rounded-2xl text-xs font-black transition-all shadow-lg shadow-indigo-200 flex items-center gap-2 cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      {isExtracting ? (
+                        <>
+                          <Loader2 size={15} className="animate-spin" />
+                          <span>새 교재 DB 생성 중...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Wand2 size={15} />
+                          <span>목차 + {autoAnalysis.totalItemCount}문항 새 교재 DB 생성</span>
+                          <ArrowRight size={15} />
+                        </>
+                      )}
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -1908,19 +2108,45 @@ export default function TextbookDataManagerMain() {
           {/* 하단 액션 요약 */}
           {builderTrack === 'auto' && autoAnalysis && (
             <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-2 bg-indigo-50/70 p-3 rounded-2xl">
-              <span className="text-xs font-bold text-slate-700">
-                자동 선택: <strong className="text-indigo-600 font-black">{autoAnalysis.totalUnitCount}개 단원</strong> ·{' '}
-                <strong className="text-purple-600 font-black">{autoAnalysis.totalItemCount}문항</strong>
-              </span>
-              <button
-                type="button"
-                onClick={handleAutoCreateTextbook}
-                disabled={isExtracting || autoAnalysis.totalItemCount === 0}
-                className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-black text-xs rounded-xl shadow-xs transition-colors flex items-center gap-1 cursor-pointer disabled:opacity-40"
-              >
-                <span>새 교재 DB 생성</span>
-                <ArrowRight size={13} />
-              </button>
+              {autoDiffReport ? (
+                <>
+                  <span className="text-xs font-bold text-slate-700">
+                    비교 결과:{' '}
+                    <strong className="text-emerald-600 font-black">
+                      +{autoDiffReport.newUnitCount}단원 · +{autoDiffReport.newItemCount}문항 신규
+                    </strong>{' '}
+                    <span className="text-slate-500">(기존 {autoDiffReport.existingItemCount}문항 유지)</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleAutoUpsertTextbook}
+                    disabled={
+                      isExtracting ||
+                      (autoDiffReport.newUnitCount === 0 && autoDiffReport.newItemCount === 0)
+                    }
+                    className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs rounded-xl shadow-xs transition-colors flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                  >
+                    <span>기존 DB 업서트</span>
+                    <ArrowRight size={13} />
+                  </button>
+                </>
+              ) : (
+                <>
+                  <span className="text-xs font-bold text-slate-700">
+                    자동 선택: <strong className="text-indigo-600 font-black">{autoAnalysis.totalUnitCount}개 단원</strong> ·{' '}
+                    <strong className="text-purple-600 font-black">{autoAnalysis.totalItemCount}문항</strong>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleAutoCreateTextbook}
+                    disabled={isExtracting || autoAnalysis.totalItemCount === 0}
+                    className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-black text-xs rounded-xl shadow-xs transition-colors flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                  >
+                    <span>새 교재 DB 생성</span>
+                    <ArrowRight size={13} />
+                  </button>
+                </>
+              )}
             </div>
           )}
 
@@ -2008,41 +2234,103 @@ export default function TextbookDataManagerMain() {
             </div>
           </div>
 
-          {/* ── 분기 A: 자동 모드 생성 미리보기 ── */}
+          {/* ── 분기 A: 자동 모드 생성 / 기존 DB 증분 업서트 미리보기 ── */}
           {builderTrack === 'auto' && autoAnalysis && rightAutoView === 'preview' ? (
             <div className="flex-1 flex flex-col space-y-4">
-              <div className="bg-gradient-to-r from-indigo-50 to-purple-50 border border-indigo-200 rounded-2xl p-4 flex items-center justify-between gap-3 flex-wrap">
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-indigo-600 to-purple-600 text-white flex items-center justify-center shrink-0 shadow-xs">
-                    <FolderTree size={20} />
-                  </div>
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="font-black text-slate-900 text-sm truncate">
-                        {autoBookName || autoAnalysis.suggestedBookName}
-                      </span>
-                      <span className="text-[10px] bg-emerald-100 text-emerald-700 px-2 py-0.5 rounded-md font-black shrink-0">
-                        생성 대기 미리보기
-                      </span>
+              {autoDiffReport ? (
+                <div className="bg-gradient-to-r from-emerald-50 to-teal-50 border border-emerald-200 rounded-2xl p-4 flex items-center justify-between gap-3 flex-wrap">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-emerald-600 to-teal-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+                      <GitBranch size={20} />
                     </div>
-                    <p className="text-xs text-slate-600 mt-0.5">
-                      감지 깊이 <strong>{autoAnalysis.detectedMaxDepth}겹</strong> · 총{' '}
-                      <strong>{autoAnalysis.totalUnitCount}개 단원</strong> ·{' '}
-                      <strong className="text-indigo-600">{autoAnalysis.totalItemCount}문항</strong>이 새 교재 DB로 생성됩니다.
-                    </p>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-black text-slate-900 text-sm truncate">
+                          {autoDiffReport.matchedBook.name}
+                        </span>
+                        <span className="text-[10px] bg-emerald-100 text-emerald-800 border border-emerald-200 px-2 py-0.5 rounded-md font-black shrink-0">
+                          기존 DB 자동 비교 · 업서트 미리보기
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-600 mt-0.5">
+                        유지{' '}
+                        <strong>
+                          {autoDiffReport.matchedUnitCount}단원 · {autoDiffReport.existingItemCount}문항
+                        </strong>{' '}
+                        / 신규 추가{' '}
+                        <strong className="text-emerald-700">
+                          +{autoDiffReport.newUnitCount}단원 · +{autoDiffReport.newItemCount}문항
+                        </strong>
+                        {autoDiffReport.orphanExistingItemCount > 0 && (
+                          <span className="text-slate-500">
+                            {' '}
+                            · 원천 미포함 기존 {autoDiffReport.orphanExistingItemCount}문항 보존
+                          </span>
+                        )}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setUpsertTargetBookId('__NEW__')}
+                      className="px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-xl text-xs font-black cursor-pointer"
+                    >
+                      새로 만들기
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleAutoUpsertTextbook}
+                      disabled={
+                        isExtracting ||
+                        (autoDiffReport.newUnitCount === 0 && autoDiffReport.newItemCount === 0)
+                      }
+                      className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black shadow-sm flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+                    >
+                      {isExtracting ? <Loader2 size={14} className="animate-spin" /> : <GitBranch size={14} />}
+                      <span>
+                        {autoDiffReport.newUnitCount === 0 && autoDiffReport.newItemCount === 0
+                          ? '변경사항 없음'
+                          : '추가분 업서트 반영'}
+                      </span>
+                    </button>
                   </div>
                 </div>
+              ) : (
+                <div className="bg-gradient-to-r from-indigo-50 to-purple-50 border border-indigo-200 rounded-2xl p-4 flex items-center justify-between gap-3 flex-wrap">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-indigo-600 to-purple-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+                      <FolderTree size={20} />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="font-black text-slate-900 text-sm truncate">
+                          {autoBookName || autoAnalysis.suggestedBookName}
+                        </span>
+                        <span className="text-[10px] bg-emerald-100 text-emerald-700 px-2 py-0.5 rounded-md font-black shrink-0">
+                          생성 대기 미리보기
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-600 mt-0.5">
+                        감지 깊이 <strong>{autoAnalysis.detectedMaxDepth}겹</strong> · 총{' '}
+                        <strong>{autoAnalysis.totalUnitCount}개 단원</strong> ·{' '}
+                        <strong className="text-indigo-600">{autoAnalysis.totalItemCount}문항</strong>이 새 교재 DB로 생성됩니다.
+                      </p>
+                    </div>
+                  </div>
 
-                <button
-                  type="button"
-                  onClick={handleAutoCreateTextbook}
-                  disabled={isExtracting || autoAnalysis.totalItemCount === 0}
-                  className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black shadow-sm flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
-                >
-                  {isExtracting ? <Loader2 size={14} className="animate-spin" /> : <Wand2 size={14} />}
-                  <span>확정 생성하기</span>
-                </button>
-              </div>
+                  <button
+                    type="button"
+                    onClick={handleAutoCreateTextbook}
+                    disabled={isExtracting || autoAnalysis.totalItemCount === 0}
+                    className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black shadow-sm flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+                  >
+                    {isExtracting ? <Loader2 size={14} className="animate-spin" /> : <Wand2 size={14} />}
+                    <span>확정 생성하기</span>
+                  </button>
+                </div>
+              )}
 
               <div className="flex-1 overflow-y-auto max-h-[500px] pr-1 scrollbar-thin">
                 {renderAutoDraftPreview(autoAnalysis.units)}

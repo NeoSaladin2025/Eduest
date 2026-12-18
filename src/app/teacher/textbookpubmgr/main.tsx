@@ -2,6 +2,7 @@
 
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowRight,
   ArrowUp,
@@ -13,11 +14,13 @@ import {
   ChevronRight,
   Edit3,
   Eye,
+  GitBranch,
   GraduationCap,
   Layers,
   Loader2,
   MinusSquare,
   Plus,
+  RefreshCw,
   Save,
   Scissors,
   Search,
@@ -46,6 +49,30 @@ import {
   recomputeUnitCodes,
   renameUnitInTree,
 } from '@/lib/textbookTreeUtils';
+import {
+  bankSubtreeToIncoming,
+  computeAdditiveTreeUpsert,
+  findPublishedBooksUsingSourceBook,
+  normalizeBookTitleKey,
+  refreshPublishedItemMeta,
+} from '@/lib/textbookDiffUtils';
+
+interface PublishedSyncSummary {
+  publishedTextbookId: string;
+  publishedTitle: string;
+  publishMode: PublishedTextbookMode;
+  addedUnitsCount: number;
+  matchedUnitsCount: number;
+  addedItemCount: number;
+  skippedExistingCount: number;
+  updatedMetaCount: number;
+  totalBeforeItemCount: number;
+  totalAfterItemCount: number;
+  assignedStudentCount: number;
+  inChoiceBankCount: number;
+  missingChoiceBankCount: number;
+  addedItemNamesPreview: string[];
+}
 
 const GRADES = ['전체', '중1', '중2', '중3', '고1', '고2', '고3'];
 
@@ -123,8 +150,12 @@ export default function TextbookPublishManagerMain({
   const [expandedDraftItems, setExpandedDraftItems] = useState<Set<string>>(new Set());
   const [collapsedDraftUnits, setCollapsedDraftUnits] = useState<Set<string>>(new Set());
 
-  // 단원 이름 수정 모달
+  // 단원 이름 수정 모달 & 증분 업서트 검증 상태
   const [renameUnitModal, setRenameUnitModal] = useState<{ id: string; name: string } | null>(null);
+  const [targetSyncBookId, setTargetSyncBookId] = useState<string | null>(null);
+  const [syncPreview, setSyncPreview] = useState<PublishedSyncSummary | null>(null);
+  const [syncPreviewLoading, setSyncPreviewLoading] = useState<boolean>(false);
+  const [draftMergeNotice, setDraftMergeNotice] = useState<string | null>(null);
 
   // ── 3. 학년 무관 학생 배정 패널 상태 ──
   const [assignTargetBookId, setAssignTargetBookId] = useState<string | null>(null);
@@ -245,6 +276,92 @@ export default function TextbookPublishManagerMain({
     setCheckedBankUnitIds(new Set());
     setExcludedBankItemIds(new Set());
   }, [activeBankBook?.id]);
+
+  // 좌측 교재 DB와 매칭되는 기존 실전 교재 탐색 (source_books 우선, 제목 fallback)
+  const matchingPublishedBooks = useMemo(() => {
+    if (!activeBankBook) return [];
+    const bySource = findPublishedBooksUsingSourceBook(publishedBooks, activeBankBook.id);
+    const seen = new Set(bySource.map((b) => b.id));
+    const bankKey = normalizeBookTitleKey(activeBankBook.name);
+    const byTitle = publishedBooks.filter(
+      (pb) => !seen.has(pb.id) && bankKey && normalizeBookTitleKey(pb.title) === bankKey
+    );
+    return [...bySource, ...byTitle];
+  }, [activeBankBook, publishedBooks]);
+
+  // 선택 가능한 업서트 타깃 실전 교재 (매칭된 교재 우선, 편집 중인 교재 반영)
+  const resolvedSyncTargetBookId = useMemo(() => {
+    if (matchingPublishedBooks.length === 0) return null;
+    if (targetSyncBookId && matchingPublishedBooks.some((b) => b.id === targetSyncBookId)) {
+      return targetSyncBookId;
+    }
+    if (editingPublishedId && matchingPublishedBooks.some((b) => b.id === editingPublishedId)) {
+      return editingPublishedId;
+    }
+    return matchingPublishedBooks[0].id;
+  }, [matchingPublishedBooks, targetSyncBookId, editingPublishedId]);
+
+  const fetchSyncPreview = async (pubId: string, sourceBookId: string) => {
+    if (!canEdit) return;
+    setSyncPreviewLoading(true);
+    try {
+      const res = await fetch('/api/textbook/publish', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'preview_sync_upsert_published_textbook',
+          id: pubId,
+          sourceBookId,
+        }),
+      });
+      const data = await res.json();
+      if (data?.success && data.summary) {
+        setSyncPreview(data.summary);
+      } else {
+        setSyncPreview(null);
+      }
+    } catch (e) {
+      console.error('Failed to preview sync upsert:', e);
+      setSyncPreview(null);
+    } finally {
+      setSyncPreviewLoading(false);
+    }
+  };
+
+  const activeBankBookId = activeBankBook?.id || null;
+
+  useEffect(() => {
+    if (!canEdit || !activeBankBookId || !resolvedSyncTargetBookId) {
+      setSyncPreview(null);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      setSyncPreviewLoading(true);
+      try {
+        const res = await fetch('/api/textbook/publish', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'preview_sync_upsert_published_textbook',
+            id: resolvedSyncTargetBookId,
+            sourceBookId: activeBankBookId,
+          }),
+        });
+        const data = await res.json();
+        if (!cancelled) {
+          setSyncPreview(data?.success && data.summary ? data.summary : null);
+        }
+      } catch {
+        if (!cancelled) setSyncPreview(null);
+      } finally {
+        if (!cancelled) setSyncPreviewLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [canEdit, activeBankBookId, resolvedSyncTargetBookId, publishedBooks]);
 
   // ── 좌측 DB 선별 유틸 ──
   function getUnitCheckState(unit: TextbookUnit): 'checked' | 'partial' | 'unchecked' {
@@ -457,10 +574,171 @@ export default function TextbookPublishManagerMain({
     }
   };
 
-  // ➕ 선택한 단원·문항을 중앙 편집기(새 교재 초안 또는 편집 중인 교재)에 담기 / 복수 교재 믹스
+  // 🔄 기존 실전 교재와 원본 DB 자동 비교 후 추가분만 업서트
+  const handleSyncUpsertPublishedBook = async (useCheckedSelectionOnly: boolean = false) => {
+    if (!canEdit || !activeBankBook || !resolvedSyncTargetBookId) return;
+    const targetPub = publishedBooks.find((p) => p.id === resolvedSyncTargetBookId);
+    if (!targetPub) return;
+
+    const incomingUnitsPayload = useCheckedSelectionOnly
+      ? bankSubtreeToIncoming(activeBankBook, activeBankUnits, activeBankItems, {
+          isUnitIncluded: (u) => getUnitCheckState(u) !== 'unchecked',
+          isItemIncluded: (item) => !excludedBankItemIds.has(item.id),
+        })
+      : undefined;
+
+    if (useCheckedSelectionOnly && (!incomingUnitsPayload || incomingUnitsPayload.length === 0)) {
+      alert('좌측에서 업서트할 단원이나 문항을 먼저 체크해주세요.');
+      return;
+    }
+
+    setSavingBook(true);
+    try {
+      // 실행 직전 서버 최신 검증
+      const preRes = await fetch('/api/textbook/publish', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'preview_sync_upsert_published_textbook',
+          id: resolvedSyncTargetBookId,
+          sourceBookId: activeBankBook.id,
+          incomingUnits: incomingUnitsPayload,
+          source_books: [
+            { id: activeBankBook.id, name: activeBankBook.name, grade: activeBankBook.grade },
+          ],
+        }),
+      });
+      const preData = await preRes.json();
+      if (!preData?.success || !preData.summary) {
+        alert(preData?.error || '사전 비교 검증에 실패했습니다.');
+        return;
+      }
+
+      const s: PublishedSyncSummary = preData.summary;
+      setSyncPreview(s);
+
+      if (s.addedUnitsCount === 0 && s.addedItemCount === 0 && s.updatedMetaCount === 0) {
+        alert(`'${s.publishedTitle}' 교재는 이미 최신 상태입니다. (추가할 신규 단원/문항 없음)`);
+        return;
+      }
+
+      const confirmLines = [
+        `[${s.publishedTitle}] 실전 교재에 추가분만 업서트합니다.`,
+        `• 신규 단원: +${s.addedUnitsCount}개 (기존 유지 ${s.matchedUnitsCount}개)`,
+        `• 신규 문항: +${s.addedItemCount}문항 (기존 중복 ${s.skippedExistingCount}문항 제외 → 총 ${s.totalAfterItemCount}문항)`,
+        `• 배정 학생: ${s.assignedStudentCount}명 (기존 배정 및 풀이 기록 그대로 유지)`,
+      ];
+      if (s.missingChoiceBankCount > 0) {
+        confirmLines.push(
+          `⚠️ 신규 문항 중 객관식 보기 뱅크 미등록 ${s.missingChoiceBankCount}문항 포함 (추후 객관식화 가능)`
+        );
+      }
+      if (!confirm(confirmLines.join('\n'))) return;
+
+      const execRes = await fetch('/api/textbook/publish', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'sync_upsert_published_textbook',
+          id: resolvedSyncTargetBookId,
+          sourceBookId: activeBankBook.id,
+          incomingUnits: incomingUnitsPayload,
+          source_books: [
+            { id: activeBankBook.id, name: activeBankBook.name, grade: activeBankBook.grade },
+          ],
+        }),
+      });
+      const execData = await execRes.json();
+      if (execData?.success && execData.textbook) {
+        const resSum: PublishedSyncSummary = execData.summary;
+        alert(
+          `✅ '${execData.textbook.title}' 업서트 완료!\n` +
+            `• +${resSum.addedUnitsCount}단원 · +${resSum.addedItemCount}문항 추가 (총 ${resSum.totalAfterItemCount}문항)`
+        );
+        setCheckedBankUnitIds(new Set());
+        setExcludedBankItemIds(new Set());
+        await fetchAllData(execData.textbook.id);
+        loadBookIntoEditor(execData.textbook);
+      } else {
+        alert(execData?.error || '실전 교재 업서트에 실패했습니다.');
+      }
+    } catch (e) {
+      console.error(e);
+      alert('네트워크 오류가 발생했습니다.');
+    } finally {
+      setSavingBook(false);
+    }
+  };
+
+  // ➕ 선택한 단원·문항을 중앙 편집기(새 교재 초안 또는 편집 중인 교재)에 중복 없이 비교 병합(업서트) / 믹스
   const handleAddSelectedToDraft = () => {
     if (!activeBankBook || selectedBankSummary.unitCount === 0) {
       alert('좌측에서 담을 단원이나 문항을 먼저 체크해주세요.');
+      return;
+    }
+
+    const mergedSources = [...draftSourceBooks];
+    if (!mergedSources.some((s) => s.id === activeBankBook.id)) {
+      mergedSources.push({
+        id: activeBankBook.id,
+        name: activeBankBook.name,
+        grade: activeBankBook.grade,
+      });
+    }
+
+    // 중앙 편집기에 이미 단원이 있으면 중복 단원/문항 없이 자동 비교 병합(Additive Upsert)
+    if (draftUnits.length > 0) {
+      const incomingUnits = bankSubtreeToIncoming(activeBankBook, activeBankUnits, activeBankItems, {
+        isUnitIncluded: (u) => getUnitCheckState(u) !== 'unchecked',
+        isItemIncluded: (item) => !excludedBankItemIds.has(item.id),
+      });
+      if (incomingUnits.length === 0) return;
+
+      const mergeResult = computeAdditiveTreeUpsert<PublishedTextbookItem>({
+        textbookId: editingPublishedId || 'draft',
+        existingUnits: draftUnits,
+        existingItems: draftItems,
+        incomingUnits,
+        getItemUnitId: (item) => item.unit_id,
+        makeUnitId: (depth) =>
+          `tmp_${Date.now()}_${depth}_${Math.random().toString(36).substring(2, 7)}`,
+        buildNewItem: (raw, ctx) => ({
+          id: `tmpi_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+          published_textbook_id: editingPublishedId || 'draft',
+          unit_id: ctx.unitId,
+          unit_code: ctx.unitCode,
+          drive_id: raw.drive_id,
+          name: raw.name,
+          display_name: raw.display_name || null,
+          question_number: raw.question_number ?? null,
+          question_image_drive_id: raw.question_image_drive_id || null,
+          folder_name: raw.folder_name || null,
+          folder_path: raw.folder_path || null,
+          source_book_id: raw.source_book_id || activeBankBook.id,
+          source_book_name: raw.source_book_name || activeBankBook.name,
+          source_unit_name: raw.source_unit_name || null,
+          order_index: ctx.orderIndex,
+        }),
+        refreshItemLocation: (existing, ctx, incomingMatch) =>
+          refreshPublishedItemMeta(
+            existing,
+            { unitId: ctx.unitId, unitCode: ctx.unitCode, orderIndex: ctx.orderIndex },
+            incomingMatch
+          ),
+      });
+
+      setDraftUnits(mergeResult.mergedUnits);
+      setDraftItems(mergeResult.mergedItems);
+      setDraftSourceBooks(mergedSources);
+      if (mergedSources.length > 1) {
+        setDraftMode('mixed');
+        setDraftGradeTag('믹스');
+      }
+      setDraftMergeNotice(
+        `자동 비교 병합 완료: +${mergeResult.addedUnitsCount}단원 · +${mergeResult.addedItems.length}문항 추가 (중복 ${mergeResult.skippedExistingCount}문항 제외)`
+      );
+      setCheckedBankUnitIds(new Set());
+      setExcludedBankItemIds(new Set());
       return;
     }
 
@@ -473,21 +751,13 @@ export default function TextbookPublishManagerMain({
 
     if (clonedUnits.length === 0) return;
 
-    const mergedSources = [...draftSourceBooks];
-    if (!mergedSources.some((s) => s.id === activeBankBook.id)) {
-      mergedSources.push({
-        id: activeBankBook.id,
-        name: activeBankBook.name,
-        grade: activeBankBook.grade,
-      });
-    }
-
     const nextUnits = recomputeUnitCodes([...draftUnits, ...clonedUnits]);
     const nextItems = [...draftItems, ...clonedItems];
 
     setDraftUnits(nextUnits);
     setDraftItems(nextItems);
     setDraftSourceBooks(mergedSources);
+    setDraftMergeNotice(null);
 
     // 모드 자동 판별 (복수 DB가 섞였으면 mixed, 아니면 selective)
     if (mergedSources.length > 1) {
@@ -510,6 +780,7 @@ export default function TextbookPublishManagerMain({
   };
 
   async function loadBookIntoEditor(book: PublishedTextbook) {
+    setDraftMergeNotice(null);
     setEditingPublishedId(book.id);
     setDraftTitle(book.title);
     setDraftDesc(book.description || '');
@@ -538,6 +809,7 @@ export default function TextbookPublishManagerMain({
   }
 
   function startNewDraftBook() {
+    setDraftMergeNotice(null);
     setEditingPublishedId(null);
     setDraftTitle('');
     setDraftDesc('');
@@ -1140,15 +1412,124 @@ export default function TextbookPublishManagerMain({
                 </select>
 
                 {canEdit && activeBankBook && (
-                  <button
-                    type="button"
-                    onClick={handleQuickPublishFullBook}
-                    disabled={savingBook}
-                    className="w-full py-2 px-3 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-xl text-xs font-black transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
-                  >
-                    <Wand2 size={14} />
-                    <span>⚡ 이 교재 DB 통째로 바로 등록</span>
-                  </button>
+                  <div className="space-y-2">
+                    <button
+                      type="button"
+                      onClick={handleQuickPublishFullBook}
+                      disabled={savingBook}
+                      className="w-full py-2 px-3 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-xl text-xs font-black transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Wand2 size={14} />
+                      <span>⚡ 이 교재 DB 통째로 바로 등록</span>
+                    </button>
+
+                    {/* 동일 교재 DB로 만든 기존 실전 교재 자동 감지 & 비교 업서트 카드 */}
+                    {matchingPublishedBooks.length > 0 && (
+                      <div className="p-3 rounded-2xl bg-gradient-to-br from-indigo-50/90 to-emerald-50/70 border border-indigo-200 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-black text-indigo-800 flex items-center gap-1">
+                            <GitBranch size={13} className="text-emerald-600 shrink-0" />
+                            <span>기존 실전 교재 자동 비교·업서트</span>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              resolvedSyncTargetBookId &&
+                              fetchSyncPreview(resolvedSyncTargetBookId, activeBankBook.id)
+                            }
+                            disabled={syncPreviewLoading}
+                            className="p-1 text-indigo-600 hover:bg-white rounded-md cursor-pointer"
+                            title="원본 DB 다시 검증"
+                          >
+                            <RefreshCw size={12} className={syncPreviewLoading ? 'animate-spin' : ''} />
+                          </button>
+                        </div>
+
+                        {matchingPublishedBooks.length > 1 ? (
+                          <select
+                            value={resolvedSyncTargetBookId || ''}
+                            onChange={(e) => setTargetSyncBookId(e.target.value)}
+                            className="w-full px-2.5 py-1.5 bg-white border border-indigo-200 rounded-xl text-[11px] font-black text-slate-800 focus:outline-none cursor-pointer"
+                          >
+                            {matchingPublishedBooks.map((pb) => (
+                              <option key={pb.id} value={pb.id}>
+                                {pb.title} ({pb.item_count ?? pb.items.length}문항)
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <div className="text-[11px] font-black text-slate-800 truncate bg-white/80 px-2.5 py-1 rounded-lg border border-indigo-100">
+                            대상: {matchingPublishedBooks[0].title}
+                          </div>
+                        )}
+
+                        {syncPreviewLoading ? (
+                          <div className="text-[11px] text-slate-500 font-bold flex items-center gap-1.5">
+                            <Loader2 size={12} className="animate-spin text-indigo-600" />
+                            <span>변경분 자동 검증 중...</span>
+                          </div>
+                        ) : syncPreview ? (
+                          <div className="space-y-1 text-[11px]">
+                            {syncPreview.addedUnitsCount > 0 || syncPreview.addedItemCount > 0 ? (
+                              <div className="font-bold text-slate-700 leading-snug">
+                                <span className="text-emerald-700 font-black">
+                                  +{syncPreview.addedUnitsCount}단원 · +{syncPreview.addedItemCount}문항
+                                </span>{' '}
+                                추가 가능 (기존 {syncPreview.skippedExistingCount}문항 유지 · 배정{' '}
+                                {syncPreview.assignedStudentCount}명 보존)
+                              </div>
+                            ) : (
+                              <div className="font-bold text-slate-500 flex items-center gap-1">
+                                <CheckCircle2 size={12} className="text-emerald-600 shrink-0" />
+                                <span>이미 최신 상태 (미반영 문항 없음)</span>
+                              </div>
+                            )}
+
+                            {syncPreview.missingChoiceBankCount > 0 && (
+                              <div className="text-[10px] font-bold text-amber-700 flex items-center gap-1">
+                                <AlertTriangle size={11} className="shrink-0" />
+                                <span>신규 중 객관식 뱅크 미등록 {syncPreview.missingChoiceBankCount}문항</span>
+                              </div>
+                            )}
+                          </div>
+                        ) : null}
+
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleSyncUpsertPublishedBook(false)}
+                            disabled={
+                              savingBook ||
+                              syncPreviewLoading ||
+                              !syncPreview ||
+                              (syncPreview.addedUnitsCount === 0 && syncPreview.addedItemCount === 0)
+                            }
+                            className="flex-1 py-1.5 px-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white rounded-xl text-[11px] font-black transition-colors flex items-center justify-center gap-1 cursor-pointer disabled:cursor-not-allowed"
+                          >
+                            <GitBranch size={12} />
+                            <span>
+                              {syncPreview &&
+                              (syncPreview.addedUnitsCount > 0 || syncPreview.addedItemCount > 0)
+                                ? `전체 비교 업서트 (+${syncPreview.addedItemCount}문항)`
+                                : '추가분 없음'}
+                            </span>
+                          </button>
+
+                          {selectedBankSummary.unitCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => handleSyncUpsertPublishedBook(true)}
+                              disabled={savingBook}
+                              className="py-1.5 px-2 bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-200 rounded-xl text-[11px] font-black cursor-pointer shrink-0"
+                              title="체크한 단원/문항만 비교 후 업서트"
+                            >
+                              선택분 업서트
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 )}
               </div>
             )}
@@ -1300,6 +1681,39 @@ export default function TextbookPublishManagerMain({
                 className="w-full px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-[11px] font-bold text-slate-700 focus:outline-none focus:bg-white focus:border-indigo-600"
               />
             </div>
+
+            {draftMergeNotice && (
+              <div className="px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-[11px] font-bold text-emerald-800 flex items-center justify-between gap-2">
+                <span className="truncate">{draftMergeNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setDraftMergeNotice(null)}
+                  className="text-emerald-600 hover:text-emerald-900 font-black cursor-pointer shrink-0"
+                >
+                  ✕
+                </button>
+              </div>
+            )}
+
+            {canEdit &&
+              editingPublishedId &&
+              syncPreview &&
+              syncPreview.publishedTextbookId === editingPublishedId &&
+              (syncPreview.addedUnitsCount > 0 || syncPreview.addedItemCount > 0) && (
+                <div className="px-3 py-2 rounded-xl bg-indigo-50 border border-indigo-200 flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold text-indigo-800 truncate">
+                    원본 DB 신규 +{syncPreview.addedUnitsCount}단원 · +{syncPreview.addedItemCount}문항 감지
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleSyncUpsertPublishedBook(false)}
+                    disabled={savingBook}
+                    className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[10px] font-black cursor-pointer shrink-0"
+                  >
+                    바로 업서트
+                  </button>
+                </div>
+              )}
 
             <div className="flex-1 overflow-y-auto max-h-[260px] pr-1 scrollbar-thin">
               {draftUnits.length === 0 ? (

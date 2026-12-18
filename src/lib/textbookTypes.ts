@@ -26,6 +26,8 @@ export interface TextbookUnit {
   /** 계층 번호 문자열 (예: "1", "1.1", "1.1.1", "1.1.1.1") */
   code: string;
   order_index: number;
+  /** 원천 드라이브 폴더 ID (증분 업서트 매칭용, 선택) */
+  source_folder_id?: string | null;
   children: TextbookUnit[];
   /** API 집계 시 포함되는 문항 수 */
   directItemCount?: number;

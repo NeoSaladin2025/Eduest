@@ -20,6 +20,10 @@ import {
   renameUnitInTree,
   toLegacyMajorUnits,
 } from "@/lib/textbookTreeUtils";
+import {
+  autoDraftUnitsToIncoming,
+  computeAdditiveTreeUpsert,
+} from "@/lib/textbookDiffUtils";
 import { requireAnyMenuPermission, requireMenuPermission } from "@/lib/teacherPermissionServer";
 
 const supabase = createClient(
@@ -388,6 +392,7 @@ export async function POST(req: NextRequest) {
             depth,
             code,
             order_index: order,
+            source_folder_id: node.sourceFolderId || null,
             children,
           };
         });
@@ -422,6 +427,111 @@ export async function POST(req: NextRequest) {
         textbook: newTextbook,
         unitCount: totalUnitCount,
         addedItemCount: createdItems.length,
+      });
+    }
+
+    // 1-B. 기존 교재 DB에 원천 폴더 트리 자동 비교 후 증분 업서트 (신규 단원/신규 문항만 추가)
+    if (action === "upsert_textbook_from_tree") {
+      const {
+        textbookId,
+        sourceRootFolderId,
+        sourceRootFolderName,
+        units: draftUnits,
+      } = body;
+
+      if (!textbookId) {
+        return NextResponse.json({ success: false, error: "대상 교재 DB ID가 필요합니다." }, { status: 400 });
+      }
+      if (!Array.isArray(draftUnits) || draftUnits.length === 0) {
+        return NextResponse.json({ success: false, error: "비교할 단원 구조가 없습니다." }, { status: 400 });
+      }
+
+      const targetBook = textbooks.find((tb) => tb.id === textbookId);
+      if (!targetBook) {
+        return NextResponse.json({ success: false, error: "기존 교재 DB를 찾을 수 없습니다." }, { status: 404 });
+      }
+
+      const existingUnits = normalizeTextbookUnits(targetBook);
+      const bookItems = items.filter((i) => i.textbook_id === textbookId);
+      const otherItems = items.filter((i) => i.textbook_id !== textbookId);
+      const incomingUnits = autoDraftUnitsToIncoming(draftUnits);
+      const now = new Date().toISOString();
+
+      const mergeResult = computeAdditiveTreeUpsert<TextbookItem>({
+        textbookId,
+        existingUnits,
+        existingItems: bookItems,
+        incomingUnits,
+        getItemUnitId: getItemResolvedUnitId,
+        makeUnitId: (depth) => makeUnitId(`u${depth}`),
+        buildNewItem: (raw, ctx) => ({
+          id: `tbi_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+          textbook_id: textbookId,
+          unit_id: ctx.unitId,
+          unit_code: ctx.unitCode,
+          major_unit_id: ctx.majorUnitId,
+          minor_unit_id: ctx.minorUnitId,
+          grade: targetBook.grade || "고1",
+          drive_id: raw.drive_id,
+          name: raw.name,
+          display_name: raw.display_name || null,
+          folder_name: raw.folder_name || null,
+          folder_path: raw.folder_path || null,
+          folder_id: raw.folder_id || null,
+          question_number: raw.question_number ?? null,
+          question_image_drive_id: raw.question_image_drive_id || null,
+          order_index: ctx.orderIndex,
+          added_at: now,
+        }),
+        refreshItemLocation: (existing, ctx, incomingMatch) => {
+          const nextImg = incomingMatch?.question_image_drive_id || existing.question_image_drive_id || null;
+          const nextDisplay = incomingMatch?.display_name ?? existing.display_name ?? null;
+          const nextPath = incomingMatch?.folder_path ?? existing.folder_path ?? null;
+          const metaChanged =
+            nextImg !== (existing.question_image_drive_id || null) ||
+            nextDisplay !== (existing.display_name ?? null) ||
+            nextPath !== (existing.folder_path ?? null);
+          return {
+            item: {
+              ...existing,
+              unit_id: ctx.unitId,
+              unit_code: ctx.unitCode,
+              major_unit_id: ctx.majorUnitId,
+              minor_unit_id: ctx.minorUnitId,
+              order_index: ctx.orderIndex,
+              question_image_drive_id: nextImg,
+              display_name: nextDisplay,
+              folder_path: nextPath,
+            },
+            metaChanged,
+          };
+        },
+      });
+
+      const updatedBook = syncBookUnits(
+        {
+          ...targetBook,
+          source_root_folder_id: targetBook.source_root_folder_id || sourceRootFolderId || null,
+          source_root_folder_name: targetBook.source_root_folder_name || sourceRootFolderName || null,
+        },
+        mergeResult.mergedUnits
+      );
+
+      const updatedTextbooks = textbooks.map((tb) => (tb.id === textbookId ? updatedBook : tb));
+      const updatedItems = [...otherItems, ...mergeResult.mergedItems];
+
+      await saveTextbooks(updatedTextbooks);
+      await saveTextbookItems(updatedItems);
+
+      return NextResponse.json({
+        success: true,
+        textbook: updatedBook,
+        addedUnitsCount: mergeResult.addedUnitsCount,
+        matchedUnitsCount: mergeResult.matchedUnitsCount,
+        addedItemCount: mergeResult.addedItems.length,
+        skippedExistingCount: mergeResult.skippedExistingCount,
+        updatedMetaCount: mergeResult.updatedMetaCount,
+        totalItemCount: mergeResult.mergedItems.length,
       });
     }
 
