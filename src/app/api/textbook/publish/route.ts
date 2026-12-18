@@ -8,14 +8,12 @@ import {
   SimpleStudentOption,
   TextbookAssignment,
 } from '@/lib/textbookPublishTypes';
-import { Textbook, TextbookItem, TextbookUnit } from '@/lib/textbookTypes';
-import { getMaxDepthOfUnits, normalizeTextbookUnits, recomputeUnitCodes } from '@/lib/textbookTreeUtils';
+import { TextbookUnit } from '@/lib/textbookTypes';
+import { getMaxDepthOfUnits, recomputeUnitCodes } from '@/lib/textbookTreeUtils';
 import {
-  IncomingMergeUnit,
-  bankSubtreeToIncoming,
-  computeAdditiveTreeUpsert,
-  refreshPublishedItemMeta,
-} from '@/lib/textbookDiffUtils';
+  computePublishedSyncPlanServer,
+  executeSyncUpsertPublishedTextbookServer,
+} from '@/lib/publishedTextbookSyncServer';
 import {
   getSingleStudentQuestionDetailDb,
   getStudentLedgerForTeacherDb,
@@ -134,187 +132,6 @@ function mapBookRow(row: any, includeItems: boolean): PublishedTextbook {
   };
 }
 
-async function loadBankTextbookAndItems(sourceBookId: string): Promise<{
-  book: Textbook | null;
-  items: TextbookItem[];
-}> {
-  const [{ data: listRow }, { data: itemsRow }] = await Promise.all([
-    supabase
-      .from('exam_library')
-      .select('file_data')
-      .eq('drive_id', 'textbook_builder_list_data')
-      .maybeSingle(),
-    supabase
-      .from('exam_library')
-      .select('file_data')
-      .eq('drive_id', 'textbook_builder_items_data')
-      .maybeSingle(),
-  ]);
-
-  let books: Textbook[] = [];
-  let allItems: TextbookItem[] = [];
-  try {
-    if (listRow?.file_data) {
-      const parsed = JSON.parse(listRow.file_data);
-      if (Array.isArray(parsed.textbooks)) books = parsed.textbooks;
-    }
-  } catch {
-    books = [];
-  }
-  try {
-    if (itemsRow?.file_data) {
-      const parsed = JSON.parse(itemsRow.file_data);
-      if (Array.isArray(parsed.items)) allItems = parsed.items;
-    }
-  } catch {
-    allItems = [];
-  }
-
-  const book = books.find((b) => b.id === sourceBookId) || null;
-  const items = book ? allItems.filter((i) => i.textbook_id === sourceBookId) : [];
-  return { book, items };
-}
-
-async function computePublishedSyncPlan(params: {
-  publishedTextbookId: string;
-  sourceBookId?: string | null;
-  rawIncomingUnits?: IncomingMergeUnit[] | null;
-  rawIncomingSourceBooks?: PublishedTextbookSourceRef[] | null;
-}) {
-  const { publishedTextbookId, sourceBookId, rawIncomingUnits, rawIncomingSourceBooks } = params;
-
-  const { data: prev, error: fErr } = await supabase
-    .from('published_textbooks')
-    .select('*')
-    .eq('id', publishedTextbookId)
-    .maybeSingle();
-
-  if (fErr) throw new Error(`교재 조회 실패: ${fErr.message}`);
-  if (!prev) {
-    return { notFound: true as const };
-  }
-
-  let incomingUnits: IncomingMergeUnit[] = Array.isArray(rawIncomingUnits) ? rawIncomingUnits : [];
-  const resolvedSourceBooks: PublishedTextbookSourceRef[] = Array.isArray(rawIncomingSourceBooks)
-    ? rawIncomingSourceBooks
-    : [];
-
-  if (incomingUnits.length === 0) {
-    const targetSourceIds = sourceBookId
-      ? [sourceBookId]
-      : Array.isArray(prev.source_books)
-      ? prev.source_books.map((s: PublishedTextbookSourceRef) => s.id).filter(Boolean)
-      : [];
-
-    if (targetSourceIds.length === 0) {
-      throw new Error('비교할 원본 교재 DB 정보가 없습니다.');
-    }
-
-    const collectedUnits: IncomingMergeUnit[] = [];
-    for (const sbId of targetSourceIds) {
-      const { book, items } = await loadBankTextbookAndItems(sbId);
-      if (!book) continue;
-      const bankUnits = normalizeTextbookUnits(book);
-      collectedUnits.push(...bankSubtreeToIncoming(book, bankUnits, items));
-      if (!resolvedSourceBooks.some((s) => s.id === book.id)) {
-        resolvedSourceBooks.push({ id: book.id, name: book.name, grade: book.grade });
-      }
-    }
-    incomingUnits = collectedUnits;
-  }
-
-  const prevUnits: TextbookUnit[] = Array.isArray(prev.units) ? prev.units : [];
-  const prevItems: PublishedTextbookItem[] = Array.isArray(prev.items) ? prev.items : [];
-  const now = new Date().toISOString();
-
-  const mergeResult = computeAdditiveTreeUpsert<PublishedTextbookItem>({
-    textbookId: prev.id,
-    existingUnits: prevUnits,
-    existingItems: prevItems,
-    incomingUnits,
-    getItemUnitId: (item) => item.unit_id,
-    makeUnitId: (depth) =>
-      `pu_${Date.now()}_${depth}_${Math.random().toString(36).substring(2, 6)}`,
-    buildNewItem: (raw, ctx) => ({
-      id: `pti_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-      published_textbook_id: prev.id,
-      unit_id: ctx.unitId,
-      unit_code: ctx.unitCode,
-      drive_id: raw.drive_id,
-      name: raw.name,
-      display_name: raw.display_name || null,
-      question_number: raw.question_number ?? null,
-      question_image_drive_id: raw.question_image_drive_id || null,
-      folder_name: raw.folder_name || null,
-      folder_path: raw.folder_path || null,
-      source_book_id: raw.source_book_id || sourceBookId || null,
-      source_book_name: raw.source_book_name || null,
-      source_unit_name: raw.source_unit_name || null,
-      order_index: ctx.orderIndex,
-    }),
-    refreshItemLocation: (existing, ctx, incomingMatch) =>
-      refreshPublishedItemMeta(
-        existing,
-        { unitId: ctx.unitId, unitCode: ctx.unitCode, orderIndex: ctx.orderIndex },
-        incomingMatch
-      ),
-  });
-
-  // 배정 학생 수 + 신규 문항 중 question_choice_bank 등록 여부 확인
-  const addedDriveIds = mergeResult.addedItems.map((i) => i.drive_id).filter(Boolean);
-  const [{ count: assignedStudentCount }, choiceBankRes] = await Promise.all([
-    supabase
-      .from('textbook_assignments')
-      .select('id', { count: 'exact', head: true })
-      .eq('published_textbook_id', prev.id),
-    addedDriveIds.length > 0
-      ? supabase
-          .from('question_choice_bank')
-          .select('drive_id')
-          .in('drive_id', addedDriveIds)
-      : Promise.resolve({ data: [] as { drive_id: string }[] }),
-  ]);
-
-  const choiceBankSet = new Set(
-    ((choiceBankRes as { data?: { drive_id: string }[] | null })?.data || []).map((r) => r.drive_id)
-  );
-  const inChoiceBankCount = addedDriveIds.filter((id) => choiceBankSet.has(id)).length;
-  const missingChoiceBankCount = addedDriveIds.length - inChoiceBankCount;
-
-  const mergedSourceBooks: PublishedTextbookSourceRef[] = Array.isArray(prev.source_books)
-    ? [...prev.source_books]
-    : [];
-  for (const sb of resolvedSourceBooks) {
-    if (sb?.id && !mergedSourceBooks.some((p) => p.id === sb.id)) {
-      mergedSourceBooks.push(sb);
-    }
-  }
-
-  return {
-    notFound: false as const,
-    prev,
-    now,
-    mergeResult,
-    mergedSourceBooks,
-    summary: {
-      publishedTextbookId: prev.id,
-      publishedTitle: prev.title,
-      publishMode: prev.publish_mode as PublishedTextbookMode,
-      addedUnitsCount: mergeResult.addedUnitsCount,
-      matchedUnitsCount: mergeResult.matchedUnitsCount,
-      addedItemCount: mergeResult.addedItems.length,
-      skippedExistingCount: mergeResult.skippedExistingCount,
-      updatedMetaCount: mergeResult.updatedMetaCount,
-      totalBeforeItemCount: prevItems.length,
-      totalAfterItemCount: mergeResult.mergedItems.length,
-      assignedStudentCount: assignedStudentCount || 0,
-      inChoiceBankCount,
-      missingChoiceBankCount,
-      addedItemNamesPreview: mergeResult.addedItems.slice(0, 12).map((i) => i.name),
-    },
-  };
-}
-
 // GET:
 // 1. ?mode=teacher_analytics_init -> 교사 분석 화면 초기 명단+배정 요약 (초경량, items 없음)
 // 2. ?mode=teacher_analytics&studentId=...&since=... -> 특정 학생 배정 교재 + 통합 원장 (since 변경분 없으면 upToDate)
@@ -329,12 +146,12 @@ export async function GET(req: NextRequest) {
     const bookId = searchParams.get('bookId');
     const since = searchParams.get('since');
 
-    // 1. 교사 분석 화면 초기화 (학생 명단 + 교재 배정 요약)
+    // 1. 교사 분석 화면 초기화 (학생 명단 + 교재 배정 요약 + 실전 교재 경량 버전)
     if (mode === 'teacher_analytics_init') {
       const auth = await requireMenuPermission('textbookanalytics', 'read');
       if (!auth.ok) return auth.response;
 
-      const [{ data: stuRows }, { data: assignRows }] = await Promise.all([
+      const [{ data: stuRows }, { data: assignRows }, { data: bookVerRows }] = await Promise.all([
         supabase
           .from('students')
           .select('id, name, grade')
@@ -343,6 +160,7 @@ export async function GET(req: NextRequest) {
         supabase
           .from('textbook_assignments')
           .select('id, published_textbook_id, student_id, student_name, student_grade, assigned_at'),
+        supabase.from('published_textbooks').select('id, updated_at'),
       ]);
 
       return NextResponse.json({
@@ -353,6 +171,7 @@ export async function GET(req: NextRequest) {
           grade: s.grade || '미지정',
         })),
         assignments: assignRows || [],
+        bookVersions: bookVerRows || [],
       });
     }
 
@@ -784,53 +603,33 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ success: false, error: '실전 교재 ID가 필요합니다.' }, { status: 400 });
       }
 
-      const plan = await computePublishedSyncPlan({
+      const paramsForPlan = {
         publishedTextbookId: id,
         sourceBookId: sourceBookId || null,
         rawIncomingUnits: Array.isArray(incomingUnits) ? incomingUnits : null,
         rawIncomingSourceBooks: Array.isArray(source_books) ? source_books : null,
-      });
-
-      if (plan.notFound) {
-        return NextResponse.json({ success: false, error: '실전 교재를 찾을 수 없습니다.' }, { status: 404 });
-      }
+      };
 
       if (action === 'preview_sync_upsert_published_textbook') {
+        const plan = await computePublishedSyncPlanServer(paramsForPlan);
+        if (plan.notFound) {
+          return NextResponse.json({ success: false, error: '실전 교재를 찾을 수 없습니다.' }, { status: 404 });
+        }
         return NextResponse.json({
           success: true,
           summary: plan.summary,
         });
       }
 
-      const nextMode: PublishedTextbookMode =
-        plan.mergedSourceBooks.length > 1
-          ? 'mixed'
-          : (plan.prev.publish_mode as PublishedTextbookMode) || 'selective';
-
-      const patch = {
-        units: plan.mergeResult.mergedUnits,
-        items: plan.mergeResult.mergedItems,
-        unit_count: plan.mergeResult.mergedUnits.length,
-        item_count: plan.mergeResult.mergedItems.length,
-        max_depth: getMaxDepthOfUnits(plan.mergeResult.mergedUnits),
-        source_books: plan.mergedSourceBooks,
-        publish_mode: nextMode,
-        updated_at: plan.now,
-      };
-
-      const { data: updatedRow, error: uErr } = await supabase
-        .from('published_textbooks')
-        .update(patch)
-        .eq('id', id)
-        .select('*')
-        .single();
-
-      if (uErr) throw new Error(`실전 교재 업서트 실패: ${uErr.message}`);
+      const execRes = await executeSyncUpsertPublishedTextbookServer(paramsForPlan);
+      if (execRes.notFound) {
+        return NextResponse.json({ success: false, error: '실전 교재를 찾을 수 없습니다.' }, { status: 404 });
+      }
 
       return NextResponse.json({
         success: true,
-        textbook: mapBookRow(updatedRow, true),
-        summary: plan.summary,
+        textbook: execRes.textbook,
+        summary: execRes.summary,
       });
     }
 

@@ -51,6 +51,7 @@ import {
   computeAutoDraftDiffReport,
   findMatchingTextbooksForAutoSelection,
 } from '@/lib/textbookDiffUtils';
+import { setCachedTextbooks } from '@/lib/teacherAnalyticsCache';
 
 const GRADES = ['중1', '중2', '중3', '고1', '고2', '고3'];
 
@@ -106,6 +107,7 @@ export default function TextbookDataManagerMain() {
   const [autoUseRangeFilter, setAutoUseRangeFilter] = useState<boolean>(false);
   const [rightAutoView, setRightAutoView] = useState<'preview' | 'saved'>('preview');
   const [upsertTargetBookId, setUpsertTargetBookId] = useState<string | null>(null);
+  const [cascadeFullPublished, setCascadeFullPublished] = useState<boolean>(true);
 
   // 4. 교재 DB 상태
   const [textbooks, setTextbooks] = useState<Textbook[]>([]);
@@ -605,15 +607,44 @@ export default function TextbookDataManagerMain() {
           sourceRootFolderId: autoAnalysis.rootFolderId,
           sourceRootFolderName: autoAnalysis.rootFolderName,
           units: autoAnalysis.units,
+          cascadeFullPublished,
         }),
       });
       const data = await res.json();
       if (data.success && data.textbook) {
-        alert(
-          `✅ '${data.textbook.name}' 교재 DB에 추가 업서트가 완료되었습니다!\n` +
-            `• 신규 단원: +${data.addedUnitsCount}개 (기존 유지 ${data.matchedUnitsCount}개)\n` +
-            `• 신규 문항: +${data.addedItemCount}문항 (기존 중복 건너뜀 ${data.skippedExistingCount}문항 · 총 ${data.totalItemCount}문항)`
-        );
+        if (Array.isArray(data.cascadedPublishedBooks) && data.cascadedPublishedBooks.length > 0) {
+          await setCachedTextbooks(data.cascadedPublishedBooks);
+        }
+
+        const lines = [
+          `✅ '${data.textbook.name}' 교재 DB에 추가 업서트가 완료되었습니다!`,
+          `• 신규 단원: +${data.addedUnitsCount}개 (기존 유지 ${data.matchedUnitsCount}개)`,
+          `• 신규 문항: +${data.addedItemCount}문항 (기존 중복 건너뜀 ${data.skippedExistingCount}문항 · 총 ${data.totalItemCount}문항)`,
+        ];
+        if (Array.isArray(data.cascadedSummaries) && data.cascadedSummaries.length > 0) {
+          lines.push('');
+          lines.push('🔄 연결된 [DB 통째로] 실전 교재도 함께 자동 업데이트되었습니다:');
+          for (const cs of data.cascadedSummaries) {
+            lines.push(
+              `  - ${cs.publishedTitle}: +${cs.addedUnitsCount}단원 · +${cs.addedItemCount}문항 (총 ${cs.totalAfterItemCount}문항 · 배정 학생 ${cs.assignedStudentCount}명 풀이 기록 유지)`
+            );
+            if (cs.missingChoiceBankCount > 0) {
+              lines.push(`    ⚠️ 신규 중 객관식 뱅크 미등록 ${cs.missingChoiceBankCount}문항`);
+            }
+          }
+        }
+        if (Array.isArray(data.skippedNonFullBooks) && data.skippedNonFullBooks.length > 0) {
+          lines.push('');
+          lines.push(
+            `ℹ️ 선별/믹스 실전 교재(${data.skippedNonFullBooks.map((b: { title: string }) => b.title).join(', ')})는 구성 보호를 위해 자동 반영하지 않았습니다. 필요 시 [교재 생성 및 배정]에서 반영하세요.`
+          );
+        }
+        if (data.cascadeSkippedNoPermission) {
+          lines.push('');
+          lines.push('ℹ️ 실전 교재 쓰기 권한이 없어 실전 교재 연쇄 업서트는 건너뛰었습니다.');
+        }
+
+        alert(lines.join('\n'));
         await fetchTextbookData(selectedGrade, data.textbook.id);
         setRightAutoView('saved');
         setAutoSelectedFolderIds(new Set());
@@ -2268,6 +2299,15 @@ export default function TextbookDataManagerMain() {
                           </span>
                         )}
                       </p>
+                      <label className="mt-1.5 inline-flex items-center gap-1.5 text-[11px] font-bold text-emerald-800 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={cascadeFullPublished}
+                          onChange={(e) => setCascadeFullPublished(e.target.checked)}
+                          className="rounded border-emerald-400 text-emerald-600 focus:ring-emerald-500"
+                        />
+                        <span>연결된 &apos;DB 통째로(full)&apos; 실전 교재 · 학생 분석창도 함께 자동 업서트</span>
+                      </label>
                     </div>
                   </div>
 

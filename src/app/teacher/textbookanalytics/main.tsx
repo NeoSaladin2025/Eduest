@@ -286,6 +286,8 @@ export default function TextbookAnalyticsMain({
   const [isFromCache, setIsFromCache] = useState<boolean>(false);
   const [syncingStudent, setSyncingStudent] = useState<boolean>(false);
   const syncSeqRef = useRef<number>(0);
+  const [serverBookVersionMap, setServerBookVersionMap] = useState<Map<string, string>>(new Map());
+  const autoSyncedSignatureRef = useRef<string>('');
 
   // ── 4. 교재 관리: 목록 -> 클릭 시 상세 구조 ──
   const [selectedBookId, setSelectedBookId] = useState<string | null>(initialBookId || null);
@@ -597,6 +599,12 @@ export default function TextbookAnalyticsMain({
         if (data?.success) {
           const stuList: SimpleStudentOption[] = data.students || [];
           const assigns: TextbookAssignment[] = data.assignments || [];
+          const versionsArr: Array<{ id: string; updated_at: string }> = data.bookVersions || [];
+          const verMap = new Map<string, string>();
+          for (const v of versionsArr) {
+            if (v?.id && v?.updated_at) verMap.set(v.id, v.updated_at);
+          }
+          setServerBookVersionMap(verMap);
           setStudents(stuList);
           setAllAssignments(assigns);
 
@@ -823,6 +831,45 @@ export default function TextbookAnalyticsMain({
           } else {
             setSelectedBookId(null);
           }
+
+          // 브라우저 교재 캐시(다른 탭에서 업서트) 또는 서버 버전/배정이 달라진 경우 백그라운드 자동 최신화
+          const hasLocallyNewerBook = (cached.bookRefs || []).some((ref) => {
+            const localBook = bookMap.get(ref.id);
+            return Boolean(localBook?.updated_at && localBook.updated_at !== ref.updated_at);
+          });
+          const hasServerStaleBook = (cached.bookRefs || []).some((ref) => {
+            const sv = serverBookVersionMap.get(ref.id);
+            return Boolean(sv && sv !== ref.updated_at);
+          });
+          const serverAssignIds = !loadingInit
+            ? allAssignments
+                .filter((a) => a.student_id === selectedStudentId)
+                .map((a) => a.published_textbook_id)
+                .sort()
+                .join(',')
+            : null;
+          const cachedAssignIds = (cached.assignments || [])
+            .map((a) => a.published_textbook_id)
+            .sort()
+            .join(',');
+          const hasAssignDiff =
+            serverAssignIds !== null && serverAssignIds !== cachedAssignIds;
+
+          const sig = `${selectedStudentId}|${Array.from(serverBookVersionMap.entries())
+            .filter(([id]) => bookIds.includes(id) || serverAssignIds?.includes(id))
+            .map(([id, v]) => `${id}:${v}`)
+            .sort()
+            .join(',')}|${serverAssignIds || ''}`;
+
+          if (
+            (hasLocallyNewerBook || hasServerStaleBook || hasAssignDiff) &&
+            autoSyncedSignatureRef.current !== sig
+          ) {
+            autoSyncedSignatureRef.current = sig;
+            await syncStudentFromServer(selectedStudentId, cached.lastEventAt, {
+              keepSelectedBook: true,
+            });
+          }
           return;
         }
       }
@@ -838,7 +885,7 @@ export default function TextbookAnalyticsMain({
     return () => {
       cancelled = true;
     };
-  }, [selectedStudentId]);
+  }, [selectedStudentId, loadingInit, serverBookVersionMap, allAssignments]);
 
   const currentStudent = useMemo(
     () => students.find((s) => s.id === selectedStudentId) || null,

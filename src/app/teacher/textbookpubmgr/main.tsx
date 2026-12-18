@@ -56,6 +56,7 @@ import {
   normalizeBookTitleKey,
   refreshPublishedItemMeta,
 } from '@/lib/textbookDiffUtils';
+import { setCachedTextbooks } from '@/lib/teacherAnalyticsCache';
 
 interface PublishedSyncSummary {
   publishedTextbookId: string;
@@ -560,6 +561,7 @@ export default function TextbookPublishManagerMain({
       });
       const data = await res.json();
       if (data.success && data.textbook) {
+        await setCachedTextbooks([data.textbook]);
         alert(`✅ '${data.textbook.title}' 교재가 통째로 등록되었습니다! 우측 패널에서 학년 상관없이 학생에게 배정할 수 있습니다.`);
         await fetchAllData(data.textbook.id);
         loadBookIntoEditor(data.textbook);
@@ -650,6 +652,7 @@ export default function TextbookPublishManagerMain({
       });
       const execData = await execRes.json();
       if (execData?.success && execData.textbook) {
+        await setCachedTextbooks([execData.textbook]);
         const resSum: PublishedSyncSummary = execData.summary;
         alert(
           `✅ '${execData.textbook.title}' 업서트 완료!\n` +
@@ -854,6 +857,7 @@ export default function TextbookPublishManagerMain({
       });
       const data = await res.json();
       if (data.success && data.textbook) {
+        await setCachedTextbooks([data.textbook]);
         alert(
           editingPublishedId
             ? `✅ '${data.textbook.title}' 교재 구성이 저장되었습니다.`

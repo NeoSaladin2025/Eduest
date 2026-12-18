@@ -24,6 +24,8 @@ import {
   autoDraftUnitsToIncoming,
   computeAdditiveTreeUpsert,
 } from "@/lib/textbookDiffUtils";
+import { cascadeUpsertFullPublishedBooksForSourceBook } from "@/lib/publishedTextbookSyncServer";
+import { hasWriteAccess } from "@/lib/teacherPermissions";
 import { requireAnyMenuPermission, requireMenuPermission } from "@/lib/teacherPermissionServer";
 
 const supabase = createClient(
@@ -437,6 +439,7 @@ export async function POST(req: NextRequest) {
         sourceRootFolderId,
         sourceRootFolderName,
         units: draftUnits,
+        cascadeFullPublished = true,
       } = body;
 
       if (!textbookId) {
@@ -523,6 +526,24 @@ export async function POST(req: NextRequest) {
       await saveTextbooks(updatedTextbooks);
       await saveTextbookItems(updatedItems);
 
+      let cascadeResult: {
+        cascadedBooks: any[];
+        cascadedSummaries: any[];
+        skippedNonFullBooks: Array<{ id: string; title: string; publish_mode: string }>;
+      } = { cascadedBooks: [], cascadedSummaries: [], skippedNonFullBooks: [] };
+      let cascadeSkippedNoPermission = false;
+
+      if (cascadeFullPublished) {
+        if (hasWriteAccess(auth.permissions.textbookpubmgr)) {
+          cascadeResult = await cascadeUpsertFullPublishedBooksForSourceBook({
+            sourceBook: updatedBook,
+            sourceBookItems: mergeResult.mergedItems,
+          });
+        } else {
+          cascadeSkippedNoPermission = true;
+        }
+      }
+
       return NextResponse.json({
         success: true,
         textbook: updatedBook,
@@ -532,6 +553,10 @@ export async function POST(req: NextRequest) {
         skippedExistingCount: mergeResult.skippedExistingCount,
         updatedMetaCount: mergeResult.updatedMetaCount,
         totalItemCount: mergeResult.mergedItems.length,
+        cascadedPublishedBooks: cascadeResult.cascadedBooks,
+        cascadedSummaries: cascadeResult.cascadedSummaries,
+        skippedNonFullBooks: cascadeResult.skippedNonFullBooks,
+        cascadeSkippedNoPermission,
       });
     }
 
