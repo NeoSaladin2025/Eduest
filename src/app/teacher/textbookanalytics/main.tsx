@@ -54,6 +54,7 @@ import { useTreasureConfigState } from '@/app/teacher/exammgr/useTreasureConfigS
 import ExamPrintModal from '@/app/teacher/exammgr/ExamPrintModal';
 import FilterChipBadge from '@/app/teacher/exammgr/FilterChipBadge';
 import WorksheetManagementTab from './WorksheetManagementTab';
+import { parseQuestionFromHtmlClient } from '@/lib/clientQuestionParser';
 
 const GRADES = ['전체', '중1', '중2', '중3', '고1', '고2', '고3'];
 const MIN_ATTEMPTS_FOR_MASTER = 3;
@@ -299,6 +300,8 @@ export default function TextbookAnalyticsMain({
   const [viewerLoading, setViewerLoading] = useState<boolean>(false);
   const [isViewerMaximized, setIsViewerMaximized] = useState<boolean>(false);
   const contentMemCacheRef = useRef<Map<string, string>>(new Map());
+  const noProblemImgDriveIdsRef = useRef<Set<string>>(new Set());
+  const inflightProblemImgRef = useRef<Map<string, Promise<string | null>>>(new Map());
   const [loadingQuestionDetail, setLoadingQuestionDetail] = useState<boolean>(false);
 
   const [hoverPreviewEnabled, setHoverPreviewEnabled] = useState<boolean>(false);
@@ -306,11 +309,112 @@ export default function TextbookAnalyticsMain({
     item: PublishedTextbookItem;
     tier?: MasteryTier;
     anchorRect: HoverAnchorRect;
+    imgSrc: string | null;
   } | null>(null);
+  const [hoverResolving, setHoverResolving] = useState<boolean>(false);
   const [hoverImageLoading, setHoverImageLoading] = useState<boolean>(false);
   const [hoverImageError, setHoverImageError] = useState<boolean>(false);
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const loadedHoverImgIdsRef = useRef<Set<string>>(new Set());
+  const hoverSeqRef = useRef<number>(0);
+  const loadedHoverImgUrlsRef = useRef<Set<string>>(new Set());
+
+  const getDirectQuestionImageUrl = (item: PublishedTextbookItem): string | null => {
+    if (item.question_image_drive_id) {
+      return `/api/drive/library/file?fileId=${encodeURIComponent(
+        item.question_image_drive_id
+      )}&type=image&raw=true`;
+    }
+    return contentMemCacheRef.current.get(`${item.drive_id}_problem_img`) || null;
+  };
+
+  /**
+   * 수파베이스·베르셀 부하 최소화 순으로 문제 이미지 URL 추출:
+   * 1) question_image_drive_id / 메모리 캐시
+   * 2) CDN·브라우저 캐시된 HTML(GET /api/drive/library/file) → 브라우저 내 파싱
+   * 3) 정말 HTML 내에도 없을 때만 /api/test2/extract-questions 폴백 + 음수 캐시
+   */
+  const resolveProblemImageUrl = async (item: PublishedTextbookItem): Promise<string | null> => {
+    const immediate = getDirectQuestionImageUrl(item);
+    if (immediate) return immediate;
+
+    if (noProblemImgDriveIdsRef.current.has(item.drive_id)) {
+      return null;
+    }
+
+    const existingPromise = inflightProblemImgRef.current.get(item.drive_id);
+    if (existingPromise) {
+      return existingPromise;
+    }
+
+    const promise = (async (): Promise<string | null> => {
+      try {
+        // 2순위: HTML 메모리 캐시 또는 GET(CDN 1년 + 브라우저 24시간 캐시)에서 HTML 조회 후 클라이언트 파싱
+        let html = contentMemCacheRef.current.get(`${item.drive_id}_html`) || '';
+        if (!html) {
+          const htmlRes = await fetch(
+            `/api/drive/library/file?fileId=${encodeURIComponent(item.drive_id)}&type=html`
+          );
+          if (htmlRes.ok) {
+            const htmlData = await htmlRes.json();
+            if (htmlData?.success && typeof htmlData.data === 'string' && htmlData.data) {
+              html = htmlData.data;
+              contentMemCacheRef.current.set(`${item.drive_id}_html`, html);
+            }
+          }
+        }
+
+        if (html) {
+          const parsed = parseQuestionFromHtmlClient(html, {
+            drive_id: item.drive_id,
+            name: item.name,
+            question_image_drive_id: item.question_image_drive_id || null,
+          });
+          if (parsed.imageUrl) {
+            contentMemCacheRef.current.set(`${item.drive_id}_problem_img`, parsed.imageUrl);
+            return parsed.imageUrl;
+          }
+        }
+
+        // 3순위: HTML 내 이미지 링크가 없을 때만 DB(.png) 탐색 폴백
+        const exRes = await fetch('/api/test2/extract-questions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            files: [
+              {
+                drive_id: item.drive_id,
+                name: item.name,
+                question_image_drive_id: item.question_image_drive_id || null,
+                folder_name: item.folder_name || null,
+                question_number: item.question_number ?? null,
+                display_name: item.display_name || null,
+              },
+            ],
+          }),
+        });
+        if (exRes.ok) {
+          const exData = await exRes.json();
+          const extractedUrl = exData?.questions?.[0]?.image_url || '';
+          if (extractedUrl) {
+            contentMemCacheRef.current.set(`${item.drive_id}_problem_img`, extractedUrl);
+            return extractedUrl;
+          }
+          if (exData?.success) {
+            noProblemImgDriveIdsRef.current.add(item.drive_id);
+          }
+        }
+        return null;
+      } catch (e) {
+        console.error('Failed to resolve problem image:', e);
+        return null;
+      } finally {
+        inflightProblemImgRef.current.delete(item.drive_id);
+      }
+    })();
+
+    inflightProblemImgRef.current.set(item.drive_id, promise);
+    return promise;
+  };
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -329,10 +433,12 @@ export default function TextbookAnalyticsMain({
   }, []);
 
   const cancelHoverPreview = () => {
+    hoverSeqRef.current += 1;
     if (hoverTimerRef.current) {
       clearTimeout(hoverTimerRef.current);
       hoverTimerRef.current = null;
     }
+    setHoverResolving(false);
     setHoverPreview(null);
   };
 
@@ -375,15 +481,48 @@ export default function TextbookAnalyticsMain({
       height: rect.height,
     };
 
+    const mySeq = ++hoverSeqRef.current;
     if (hoverTimerRef.current) {
       clearTimeout(hoverTimerRef.current);
     }
     hoverTimerRef.current = setTimeout(() => {
       hoverTimerRef.current = null;
-      const qImgId = item.question_image_drive_id;
+      if (hoverSeqRef.current !== mySeq) return;
+
+      const immediateUrl = getDirectQuestionImageUrl(item);
+      if (immediateUrl) {
+        setHoverResolving(false);
+        setHoverImageError(false);
+        setHoverImageLoading(!loadedHoverImgUrlsRef.current.has(immediateUrl));
+        setHoverPreview({ item, tier, anchorRect, imgSrc: immediateUrl });
+        return;
+      }
+
+      if (noProblemImgDriveIdsRef.current.has(item.drive_id)) {
+        setHoverResolving(false);
+        setHoverImageError(false);
+        setHoverImageLoading(false);
+        setHoverPreview({ item, tier, anchorRect, imgSrc: null });
+        return;
+      }
+
+      setHoverResolving(true);
       setHoverImageError(false);
-      setHoverImageLoading(Boolean(qImgId && !loadedHoverImgIdsRef.current.has(qImgId)));
-      setHoverPreview({ item, tier, anchorRect });
+      setHoverImageLoading(false);
+      setHoverPreview({ item, tier, anchorRect, imgSrc: null });
+
+      void resolveProblemImageUrl(item).then((resolvedUrl) => {
+        if (hoverSeqRef.current !== mySeq) return;
+        setHoverResolving(false);
+        if (resolvedUrl) {
+          setHoverImageLoading(!loadedHoverImgUrlsRef.current.has(resolvedUrl));
+          setHoverPreview((prev) =>
+            prev && prev.item.drive_id === item.drive_id
+              ? { ...prev, imgSrc: resolvedUrl }
+              : prev
+          );
+        }
+      });
     }, HOVER_PREVIEW_DELAY_MS);
   };
 
@@ -886,54 +1025,17 @@ export default function TextbookAnalyticsMain({
     setViewerMode(mode);
 
     if (mode === 'problem') {
-      const cacheKey = `${item.drive_id}_problem_img`;
-      const cached = contentMemCacheRef.current.get(cacheKey);
-      if (cached) {
-        setViewerContent(cached);
+      const immediateUrl = getDirectQuestionImageUrl(item);
+      if (immediateUrl) {
+        setViewerContent(immediateUrl);
         return;
       }
 
       setViewerLoading(true);
       setViewerContent(null);
       try {
-        // 1순위: question_image_drive_id 직접 로드
-        if (item.question_image_drive_id) {
-          const res = await fetch(
-            `/api/drive/library/file?fileId=${encodeURIComponent(item.question_image_drive_id)}&type=image`
-          );
-          const data = await res.json();
-          if (data?.success && data.data) {
-            contentMemCacheRef.current.set(cacheKey, data.data);
-            setViewerContent(data.data);
-            return;
-          }
-        }
-
-        // 2순위: HTML 내부 문제 이미지 또는 동일 폴더 .png 추출 (절대 해설 HTML 노출 금지)
-        const exRes = await fetch('/api/test2/extract-questions', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            files: [
-              {
-                drive_id: item.drive_id,
-                name: item.name,
-                question_image_drive_id: item.question_image_drive_id || null,
-                folder_name: item.folder_name || null,
-                question_number: item.question_number ?? null,
-                display_name: item.display_name || null,
-              },
-            ],
-          }),
-        });
-        const exData = await exRes.json();
-        const extractedUrl = exData?.questions?.[0]?.image_url || '';
-        if (extractedUrl) {
-          contentMemCacheRef.current.set(cacheKey, extractedUrl);
-          setViewerContent(extractedUrl);
-        } else {
-          setViewerContent(null);
-        }
+        const resolvedUrl = await resolveProblemImageUrl(item);
+        setViewerContent(resolvedUrl);
       } catch (e) {
         console.error('Failed to load problem image:', e);
         setViewerContent(null);
@@ -2370,7 +2472,14 @@ export default function TextbookAnalyticsMain({
           </div>
 
           <div className="p-3 bg-white flex-1 overflow-hidden flex items-center justify-center min-h-[200px] relative">
-            {hoverPreview.item.question_image_drive_id ? (
+            {hoverResolving ? (
+              <div className="py-12 px-4 flex flex-col items-center justify-center gap-2">
+                <Loader2 size={26} className="animate-spin text-indigo-600" />
+                <span className="text-[11px] font-bold text-slate-500">
+                  문제 이미지 찾는 중...
+                </span>
+              </div>
+            ) : hoverPreview.imgSrc ? (
               hoverImageError ? (
                 <div className="py-10 px-4 text-center space-y-1.5">
                   <p className="text-xs font-black text-rose-600">
@@ -2391,17 +2500,30 @@ export default function TextbookAnalyticsMain({
                     </div>
                   )}
                   <img
-                    src={`/api/drive/library/file?fileId=${encodeURIComponent(
-                      hoverPreview.item.question_image_drive_id
-                    )}&type=image&raw=true`}
+                    src={hoverPreview.imgSrc}
                     alt={hoverPreview.item.name}
                     onLoad={() => {
-                      if (hoverPreview.item.question_image_drive_id) {
-                        loadedHoverImgIdsRef.current.add(hoverPreview.item.question_image_drive_id);
+                      if (hoverPreview.imgSrc) {
+                        loadedHoverImgUrlsRef.current.add(hoverPreview.imgSrc);
                       }
                       setHoverImageLoading(false);
                     }}
                     onError={() => {
+                      const currentSrc = hoverPreview.imgSrc;
+                      const fb = currentSrc ? getDriveProxyFallbackUrl(currentSrc) : null;
+                      if (fb && fb !== currentSrc) {
+                        contentMemCacheRef.current.set(
+                          `${hoverPreview.item.drive_id}_problem_img`,
+                          fb
+                        );
+                        setHoverImageLoading(!loadedHoverImgUrlsRef.current.has(fb));
+                        setHoverPreview((prev) =>
+                          prev && prev.item.drive_id === hoverPreview.item.drive_id
+                            ? { ...prev, imgSrc: fb }
+                            : prev
+                        );
+                        return;
+                      }
                       setHoverImageLoading(false);
                       setHoverImageError(true);
                     }}
